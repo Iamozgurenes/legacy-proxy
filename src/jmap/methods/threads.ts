@@ -2,11 +2,11 @@
 //
 // Threading metadata (Message-ID / In-Reply-To / References → threadId) is
 // immutable per (mailbox, uidvalidity, uid), so it lives in the email_cache
-// table and is maintained incrementally: each build SELECTs every non-empty
-// folder, compares (uidvalidity, uidNext, exists) against the last scan, and
-// only FETCHes headers for UIDs that arrived since. The steady state — nothing
-// changed — costs one SELECT per folder and zero FETCHes; the full-account
-// header scan happens exactly once per account lifetime.
+// table and is maintained incrementally: each build LISTs the folders with
+// their STATUS, SELECTs only those whose (uidvalidity, uidNext, messages) moved
+// since the last scan, and only FETCHes headers for UIDs that arrived since.
+// The steady state — nothing changed — costs one LIST and zero SELECTs; the
+// full-account header scan happens exactly once per account lifetime.
 
 import type { ImapFlow } from "imapflow";
 import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
@@ -16,10 +16,11 @@ import { decodeEmailState, encodeEmailState } from "../../state/states.js";
 import { accountNotFound, cannotCalculateChanges } from "../errors.js";
 import { withMailbox } from "../../imap/client.js";
 import { fetchByUid } from "../../imap/uids.js";
-import { listMailboxes } from "./mailbox.js";
+import { listMailboxes, liveMailboxStatus, type LiveMailboxStatus } from "./mailbox.js";
 import { parseHeaderBlock, computeThreadIdFromHeaders } from "../../imap/headers.js";
-import { THREAD_HEADER_FIELDS } from "../../imap/fetcher.js";
+import { THREAD_HEADER_FIELDS, dateMs } from "../../imap/fetcher.js";
 import { log } from "../../util/log.js";
+import { collapseGmailCopies, type GmailCopy } from "../gmailCopies.js";
 import { type ChangesResponse } from "./_shared.js";
 
 export interface ThreadGetArgs {
@@ -61,6 +62,54 @@ interface CachedIndex {
 
 const indexCache = new Map<number, CachedIndex>();
 const INDEX_TTL_MS = 5_000;
+const inflight = new Map<number, Promise<ThreadIndex>>();
+
+// A folder this large makes `SEARCH ALL` return hundreds of thousands of UIDs.
+// The thread index can catch up from new UIDs; it must not list every UID to
+// notice a small count drift.
+export const LARGE_MAILBOX_MESSAGES = 20_000;
+
+/** Whether a count mismatch should be repaired with `SEARCH ALL`. An empty folder still reconciles, without a search. */
+export function shouldReconcileUidsBySearch(exists: number, cachedCount: number): boolean {
+  if (cachedCount === exists) return false;
+  if (exists > LARGE_MAILBOX_MESSAGES) return false;
+  return true;
+}
+
+export interface IncrementalScanPlan {
+  ranges: Array<{ start: number; end: number | null }>;
+  uidnext: number;
+}
+
+/**
+ * How to catch a folder up. A large folder that already has a scan, and is
+ * more than 2,000 UIDs behind, fetches the newest 500 and the next 500 of the
+ * backlog. The saved uidnext moves only through the backlog, so a later scan
+ * continues into the hole. Expunged UIDs can still linger, because `SEARCH ALL`
+ * stays skipped on these folders.
+ */
+export function incrementalScan(
+  exists: number,
+  startUid: number,
+  uidNext: number,
+  hasPriorScan: boolean,
+): IncrementalScanPlan {
+  const capped = hasPriorScan && exists > LARGE_MAILBOX_MESSAGES && uidNext - startUid > 2_000;
+  if (!capped) return { ranges: [{ start: startUid, end: null }], uidnext: uidNext };
+  const tail = Math.max(startUid, uidNext - 500);
+  const uidnext = Math.min(uidNext, startUid + 500);
+  const ranges: IncrementalScanPlan["ranges"] = [{ start: startUid, end: uidnext - 1 }];
+  if (tail > uidnext - 1) ranges.push({ start: tail, end: null });
+  return { ranges, uidnext };
+}
+
+// Nothing arrived and nothing was expunged since the folder was last scanned.
+export function sameAsLastScan(
+  live: LiveMailboxStatus,
+  scan: { uidvalidity: number; uidnext: number; messages: number },
+): boolean {
+  return live.uidValidity === scan.uidvalidity && live.uidNext === scan.uidnext && live.messages === scan.messages;
+}
 
 // Bring the email_cache rows for one folder up to date with the live mailbox.
 // Assumes the mailbox is already SELECTed on `client`.
@@ -89,52 +138,29 @@ async function syncMailboxScan(
     store.purgeEmailCacheMailbox(account.id, mailboxId);
   }
 
-  if (exists > 0 && uidNext > startUid) {
-    const upserts: EmailCacheUpsert[] = [];
-    for await (const msg of client.fetch(
-      `${startUid}:*`,
-      { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS },
-      { uid: true },
-    )) {
-      // `${x}:*` returns the highest-UID message even when x exceeds it.
-      if (msg.uid == null || msg.uid < startUid) continue;
-      const hb =
-        typeof msg.headers === "string" || Buffer.isBuffer(msg.headers) ? msg.headers : "";
-      const headers = parseHeaderBlock(hb);
-      const env = msg.envelope as { messageId?: string } | undefined;
-      const tid =
-        computeThreadIdFromHeaders(headers, env?.messageId ?? null) ??
-        encodeEmailId({ accountIdx: account.id, mailboxIdx: mailboxId, uidvalidity, uid: msg.uid });
-      upserts.push({
-        accountId: account.id,
-        mailboxId,
-        uidvalidity,
-        uid: msg.uid,
-        threadId: tid,
-        internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
-      });
-    }
-    store.upsertEmailCacheRows(upserts);
-  }
-
-  // Reconcile expunges (and self-heal any cache gaps): only when the row
-  // count disagrees with EXISTS, ask the server for the live UID set.
-  const cachedUids = store.getEmailCacheUids(account.id, mailboxId);
-  if (cachedUids.length !== exists) {
-    const searchResult = exists > 0 ? await client.search({ all: true }, { uid: true }) : [];
-    const live = new Set(Array.isArray(searchResult) ? (searchResult as number[]) : []);
-    const stale = cachedUids.filter((uid) => !live.has(uid));
-    store.deleteEmailCacheUids(account.id, mailboxId, stale);
-    const cachedSet = new Set(cachedUids);
-    const gaps = [...live].filter((uid) => !cachedSet.has(uid));
-    if (gaps.length > 0) {
+  const hasPriorScan = scan != null && scan.uidvalidity === uidvalidity;
+  const plan = incrementalScan(exists, startUid, uidNext, hasPriorScan);
+  if (exists > 0) {
+    for (const range of plan.ranges) {
+      if (range.end != null && range.end < range.start) continue;
+      if (range.end == null && uidNext <= range.start) continue;
+      const spec = range.end == null ? `${range.start}:*` : `${range.start}:${range.end}`;
       const upserts: EmailCacheUpsert[] = [];
-      for await (const msg of fetchByUid(
-        client,
-        gaps,
+      for await (const msg of client.fetch(
+        spec,
         { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS },
+        { uid: true },
       )) {
-        if (msg.uid == null) continue;
+        // `${x}:*` returns the highest-UID message even when x exceeds it. A
+        // FLAGS-only FETCH pushed mid-command has no envelope: not ours.
+        if (
+          msg.uid == null ||
+          msg.uid < range.start ||
+          (range.end != null && msg.uid > range.end) ||
+          !msg.envelope
+        ) {
+          continue;
+        }
         const hb =
           typeof msg.headers === "string" || Buffer.isBuffer(msg.headers) ? msg.headers : "";
         const headers = parseHeaderBlock(hb);
@@ -148,7 +174,54 @@ async function syncMailboxScan(
           uidvalidity,
           uid: msg.uid,
           threadId: tid,
-          internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
+          internaldate: dateMs(msg.internalDate) ?? 0,
+          headersRaw: Buffer.isBuffer(hb) ? hb : Buffer.from(hb),
+          headersFull: false,
+        });
+      }
+      store.upsertEmailCacheRows(upserts);
+    }
+  }
+
+  // Reconcile expunges (and self-heal any cache gaps): only when the row
+  // count disagrees with EXISTS, ask the server for the live UID set.
+  const cachedUids = store.getEmailCacheUids(account.id, mailboxId);
+  if (cachedUids.length !== exists && !shouldReconcileUidsBySearch(exists, cachedUids.length)) {
+    log.info(
+      { mailboxId, exists, cached: cachedUids.length },
+      "thread scan: skip full UID search on large mailbox",
+    );
+  } else if (cachedUids.length !== exists) {
+    const searchResult = exists > 0 ? await client.search({ all: true }, { uid: true }) : [];
+    const live = new Set(Array.isArray(searchResult) ? (searchResult as number[]) : []);
+    const stale = cachedUids.filter((uid) => !live.has(uid));
+    store.deleteEmailCacheUids(account.id, mailboxId, stale);
+    const cachedSet = new Set(cachedUids);
+    const gaps = [...live].filter((uid) => !cachedSet.has(uid));
+    if (gaps.length > 0) {
+      const upserts: EmailCacheUpsert[] = [];
+      for await (const msg of fetchByUid(
+        client,
+        gaps,
+        { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS },
+      )) {
+        if (msg.uid == null || !msg.envelope) continue;
+        const hb =
+          typeof msg.headers === "string" || Buffer.isBuffer(msg.headers) ? msg.headers : "";
+        const headers = parseHeaderBlock(hb);
+        const env = msg.envelope as { messageId?: string } | undefined;
+        const tid =
+          computeThreadIdFromHeaders(headers, env?.messageId ?? null) ??
+          encodeEmailId({ accountIdx: account.id, mailboxIdx: mailboxId, uidvalidity, uid: msg.uid });
+        upserts.push({
+          accountId: account.id,
+          mailboxId,
+          uidvalidity,
+          uid: msg.uid,
+          threadId: tid,
+          internaldate: dateMs(msg.internalDate) ?? 0,
+          headersRaw: Buffer.isBuffer(hb) ? hb : Buffer.from(hb),
+          headersFull: false,
         });
       }
       store.upsertEmailCacheRows(upserts);
@@ -159,9 +232,48 @@ async function syncMailboxScan(
     account_id: account.id,
     mailbox_id: mailboxId,
     uidvalidity,
-    uidnext: uidNext,
+    uidnext: plan.uidnext,
     messages: exists,
     scanned_at: Date.now(),
+  });
+}
+
+// The index rows as copies; on a Gmail account the All Mail and Important
+// copies of a message fold into the one in its own folder.
+function threadCopies(
+  ctx: ThreadCtx,
+  rows: { thread_id: string; internaldate: number; mailbox_id: number; uidvalidity: number; uid: number }[],
+): { members: GmailCopy[]; aliases: GmailCopy[] } {
+  const mailboxMeta = new Map(
+    (
+      ctx.store.prep(`SELECT id, role, total FROM mailbox WHERE account_id = ?`).all(ctx.account.id) as {
+        id: number;
+        role: string | null;
+        total: number;
+      }[]
+    ).map((row) => [row.id, row] as const),
+  );
+  const copies: GmailCopy[] = rows.map((row) => {
+    const meta = mailboxMeta.get(row.mailbox_id);
+    return {
+      threadId: row.thread_id,
+      internaldate: row.internaldate,
+      mailboxId: row.mailbox_id,
+      uidvalidity: row.uidvalidity,
+      uid: row.uid,
+      role: meta?.role ?? null,
+      total: meta?.total ?? 0,
+    };
+  });
+  return ctx.account.kind === "gmail" ? collapseGmailCopies(copies) : { members: copies, aliases: [] };
+}
+
+function copyEmailId(ctx: ThreadCtx, row: GmailCopy): string {
+  return encodeEmailId({
+    accountIdx: ctx.account.id,
+    mailboxIdx: row.mailboxId,
+    uidvalidity: row.uidvalidity,
+    uid: row.uid,
   });
 }
 
@@ -182,6 +294,28 @@ export async function buildThreadIndex(
     return cached.index;
   }
 
+  // One build per account at a time: a request that arrives mid-build waits
+  // for it rather than walking the same folders again on another connection.
+  const running = inflight.get(ctx.account.id);
+  if (running) {
+    await running.catch(() => {});
+    return buildThreadIndex(ctx, opts);
+  }
+  const build = rebuildThreadIndex(ctx, wantFlags, curState, now);
+  inflight.set(ctx.account.id, build);
+  try {
+    return await build;
+  } finally {
+    inflight.delete(ctx.account.id);
+  }
+}
+
+async function rebuildThreadIndex(
+  ctx: ThreadCtx,
+  wantFlags: boolean,
+  curState: number,
+  now: number,
+): Promise<ThreadIndex> {
   // Long scans ride the bulk connection so they don't queue behind (or hold
   // up) interactive method calls sharing the request-path connection. The
   // lease is held for the whole scan and returned however this exits.
@@ -189,7 +323,11 @@ export async function buildThreadIndex(
   const client = lease ? lease.client : ctx.client;
   try {
 
-    const all = await listMailboxes(client, ctx.account, ctx.store);
+    // A fresh LIST reports every folder's UIDVALIDITY, UIDNEXT and count in one
+    // round trip (LIST-STATUS); only folders where those moved get SELECTed.
+    // Before, each build SELECTed every non-empty folder, and on Gmail, where
+    // every label is a folder, that alone took tens of seconds.
+    const all = await listMailboxes(client, ctx.account, ctx.store, { force: true });
     const rows = ctx.store
       .prep(`SELECT id, name, uidvalidity FROM mailbox WHERE account_id = ?`)
       .all(ctx.account.id) as { id: number; name: string; uidvalidity: number }[];
@@ -200,10 +338,11 @@ export async function buildThreadIndex(
       const mailboxIdx = decodeMailboxId(m.id).mailboxIdx;
       const row = rowById.get(mailboxIdx);
       if (!row) continue;
-      // Skip folders that are empty and known-empty: no SELECT round trip. The
-      // mailbox list carries STATUS counts (≤30s stale, same as before).
       const scan = ctx.store.getMailboxScan(ctx.account.id, mailboxIdx);
       if (m.totalEmails === 0 && (scan?.messages ?? 0) === 0) continue;
+      // Flags are mutable and not in the scan, so a flags build still reads them.
+      const live = liveMailboxStatus(ctx.account.id, row.name);
+      if (!wantFlags && live && scan && sameAsLastScan(live, scan)) continue;
       try {
         await withMailbox(client, row.name, async () => {
           await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store);
@@ -242,21 +381,20 @@ export async function buildThreadIndex(
       flagsByEmail,
     };
     // Rows come back ordered by internaldate ascending (RFC 8621 §3 order).
-    for (const r of ctx.store.getThreadIndexRows(ctx.account.id)) {
-      const eid = encodeEmailId({
-        accountIdx: ctx.account.id,
-        mailboxIdx: r.mailbox_id,
-        uidvalidity: r.uidvalidity,
-        uid: r.uid,
-      });
-      let arr = index.members.get(r.thread_id);
+    const collapsed = threadCopies(ctx, ctx.store.getThreadIndexRows(ctx.account.id));
+    const publish = (row: GmailCopy, asMember: boolean) => {
+      const eid = copyEmailId(ctx, row);
+      index.byEmail.set(eid, row.threadId);
+      if (!asMember) return;
+      let arr = index.members.get(row.threadId);
       if (!arr) {
         arr = [];
-        index.members.set(r.thread_id, arr);
+        index.members.set(row.threadId, arr);
       }
       arr.push(eid);
-      index.byEmail.set(eid, r.thread_id);
-    }
+    };
+    for (const row of collapsed.members) publish(row, true);
+    for (const row of collapsed.aliases) publish(row, false);
 
     indexCache.set(ctx.account.id, {
       expiresAt: now + INDEX_TTL_MS,
@@ -270,6 +408,38 @@ export async function buildThreadIndex(
   }
 }
 
+function accountHasBeenScanned(ctx: ThreadCtx): boolean {
+  const missing = ctx.store
+    .prep(
+      `SELECT COUNT(*) AS n FROM mailbox m
+       LEFT JOIN mailbox_scan s ON s.account_id = m.account_id AND s.mailbox_id = m.id
+       WHERE m.account_id = ? AND m.total > 0 AND s.mailbox_id IS NULL`,
+    )
+    .get(ctx.account.id) as { n: number };
+  const scans = ctx.store
+    .prep(`SELECT COUNT(*) AS n FROM mailbox_scan WHERE account_id = ?`)
+    .get(ctx.account.id) as { n: number };
+  return scans.n > 0 && missing.n === 0;
+}
+
+function cachedThreadMembers(ctx: ThreadCtx, threadId: string): string[] | null {
+  const rows = ctx.store
+    .prep(
+      `SELECT mailbox_id, uidvalidity, uid, thread_id, internaldate FROM email_cache
+       WHERE account_id = ? AND thread_id = ?
+       ORDER BY internaldate ASC, uid ASC`,
+    )
+    .all(ctx.account.id, threadId) as {
+    mailbox_id: number;
+    uidvalidity: number;
+    uid: number;
+    thread_id: string;
+    internaldate: number;
+  }[];
+  if (rows.length === 0) return null;
+  return threadCopies(ctx, rows).members.map((row) => copyEmailId(ctx, row));
+}
+
 export async function threadGet(
   args: ThreadGetArgs,
   ctx: ThreadCtx,
@@ -278,9 +448,29 @@ export async function threadGet(
   const list: ThreadJson[] = [];
   const notFound: string[] = [];
   const ids = args.ids ?? [];
-  // Build (or reuse cached) thread membership map across the account.
-  const idx = await buildThreadIndex(ctx);
+  // Rows written by Email/get are not a full account scan. Use them only
+  // after every non-empty folder has a scan row. A known thread is then
+  // answered from those rows and is not rechecked against the server.
+  const scanned = accountHasBeenScanned(ctx);
+  const unresolved: string[] = [];
   for (const id of ids) {
+    const cached = scanned ? cachedThreadMembers(ctx, id) : null;
+    if (cached) {
+      list.push({ id, emailIds: cached });
+      continue;
+    }
+    unresolved.push(id);
+  }
+  if (unresolved.length === 0) {
+    return {
+      accountId: args.accountId,
+      state: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
+      list,
+      notFound,
+    };
+  }
+  const idx = await buildThreadIndex(ctx);
+  for (const id of unresolved) {
     const members = idx.members.get(id);
     if (members && members.length > 0) {
       list.push({ id, emailIds: members });

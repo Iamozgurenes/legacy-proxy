@@ -7,6 +7,21 @@ export const VACATION_CAPABILITY = "urn:ietf:params:jmap:vacationresponse";
 export const WS_CAPABILITY = "urn:ietf:params:jmap:websocket";
 export const SIEVE_CAPABILITY = "urn:bulwark:params:jmap:sieve";
 export const CONTACTS_CAPABILITY = "urn:ietf:params:jmap:contacts";
+export const CALENDARS_CAPABILITY = "urn:ietf:params:jmap:calendars";
+/**
+ * Keyword enumeration: `Keyword/get` lists every keyword in the account with
+ * its counts, so a client need not walk the whole mailbox to find out which
+ * tags exist. A backend whose folders are also tags - Gmail labels are both -
+ * can name and colour them here too.
+ */
+export const KEYWORDS_CAPABILITY = "https://bulwarkmail.com/ns/jmap/keywords";
+/**
+ * Delivery notifications that name the mail (draft-ietf-jmap-emailpush): a
+ * subscriber registers a filter and a property list on its PushSubscription
+ * and every delivery that passes arrives as an `EmailPush` object. Without it
+ * a client is told only that *something* arrived and has to guess what.
+ */
+export const EMAIL_PUSH_CAPABILITY = "urn:ietf:params:jmap:emailpush";
 
 // Every capability the /jmap endpoint accepts in a request's `using` list
 // (RFC 8620 §3.6.1). Must cover everything buildSession can advertise —
@@ -19,6 +34,9 @@ export const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   VACATION_CAPABILITY,
   SIEVE_CAPABILITY,
   CONTACTS_CAPABILITY,
+  CALENDARS_CAPABILITY,
+  KEYWORDS_CAPABILITY,
+  EMAIL_PUSH_CAPABILITY,
 ]);
 
 export function coreCapabilityProps(cfg: AppConfig) {
@@ -34,6 +52,9 @@ export function coreCapabilityProps(cfg: AppConfig) {
   };
 }
 
+/** Announced as maxSizeAttachmentsPerEmail and enforced by Email/set create. */
+export const MAX_SIZE_ATTACHMENTS_PER_EMAIL = 50_000_000;
+
 export function mailCapabilityProps() {
   return {
     // IMAP messages live in exactly one mailbox; expose the cap as 1 so
@@ -41,7 +62,7 @@ export function mailCapabilityProps() {
     maxMailboxesPerEmail: 1,
     maxMailboxDepth: null,
     maxSizeMailboxName: 490,
-    maxSizeAttachmentsPerEmail: 50_000_000,
+    maxSizeAttachmentsPerEmail: MAX_SIZE_ATTACHMENTS_PER_EMAIL,
     // Without IMAP SORT, only UID-order (≈ receivedAt) is cheap. The other
     // properties would require fetching headers for every match before
     // sorting; refuse them up front so clients don't pick something we'll
@@ -56,6 +77,12 @@ export function submissionCapabilityProps() {
     maxDelayedSend: 0,
     submissionExtensions: {},
   };
+}
+
+export function calendarsCapabilityProps() {
+  // CalDAV resources live in exactly one collection. Calendars are created
+  // with MKCALENDAR (Calendar/set).
+  return { maxCalendarsPerEvent: 1, mayCreateCalendar: true };
 }
 
 export function contactsCapabilityProps() {

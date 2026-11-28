@@ -1,51 +1,7 @@
-import type { ImapPool } from "../imap/pool.js";
-import type { Store, AccountRow } from "../state/store.js";
-import type { AppConfig } from "../util/config.js";
-import type { PushDispatcher } from "../push/dispatcher.js";
 import { log } from "../util/log.js";
 import { JmapError, invalidArguments, unknownMethod } from "./errors.js";
 import { harvestCreatedIds, resolveArgs, type CreatedIds } from "./refs.js";
-import {
-  mailboxGet,
-  mailboxQuery,
-  mailboxQueryChanges,
-  mailboxChanges,
-  mailboxSet,
-} from "./methods/mailbox.js";
-import {
-  emailGet,
-  emailQuery,
-  emailSet,
-  emailChanges,
-  emailQueryChanges,
-  emailCopy,
-  emailParse,
-  emailImport,
-  searchSnippetGet,
-} from "./methods/email.js";
-import { identityGet, identitySet, identityChanges } from "./methods/identity.js";
-import {
-  emailSubmissionChanges,
-  emailSubmissionGet,
-  emailSubmissionQuery,
-  emailSubmissionSet,
-} from "./methods/submission.js";
-import { vacationGet, vacationSet, vacationChanges } from "./methods/vacation.js";
-import {
-  addressBookGet,
-  addressBookSet,
-  addressBookChanges,
-  contactCardGet,
-  contactCardQuery,
-  contactCardSet,
-  contactCardChanges,
-  contactCardQueryChanges,
-  contactsAvailable,
-} from "./methods/contacts.js";
-import { threadGet, threadChanges } from "./methods/threads.js";
-import { pushSubscriptionGet, pushSubscriptionSet } from "./methods/push.js";
-import { resolveProvider } from "../auth/providers.js";
-import { openCredentials } from "../auth/credentials.js";
+import { describeArgs, describeTrace, newTrace, runTraced } from "./trace.js";
 
 export type MethodCall = [string, Record<string, unknown>, string];
 
@@ -60,214 +16,84 @@ export interface RequestEnvelope {
   createdIds?: Record<string, string>;
 }
 
+/**
+ * RFC 8620 §3.3: a Request object has `using` (strings), `methodCalls` (each a
+ * [name, arguments object, call id] triple) and optionally `createdIds` (an
+ * object). Anything else is answered with the `notRequest` problem.
+ */
+export function isRequestEnvelope(env: unknown): env is RequestEnvelope {
+  if (!env || typeof env !== "object" || Array.isArray(env)) return false;
+  const e = env as Record<string, unknown>;
+  if (!Array.isArray(e.using) || !e.using.every((c) => typeof c === "string")) return false;
+  if (!Array.isArray(e.methodCalls)) return false;
+  const isCall = (c: unknown) =>
+    Array.isArray(c) &&
+    c.length === 3 &&
+    typeof c[0] === "string" &&
+    !!c[1] &&
+    typeof c[1] === "object" &&
+    !Array.isArray(c[1]) &&
+    typeof c[2] === "string";
+  if (!e.methodCalls.every(isCall)) return false;
+  if (e.createdIds !== undefined && (!e.createdIds || typeof e.createdIds !== "object" || Array.isArray(e.createdIds))) {
+    return false;
+  }
+  return true;
+}
+
+/** The problem answer for a body that is not a JMAP Request object. */
+export const NOT_REQUEST_PROBLEM = {
+  type: "urn:ietf:params:jmap:error:notRequest",
+  status: 400,
+  detail: "The request body is not a valid JMAP Request object",
+} as const;
+
 export interface ResponseEnvelope {
   methodResponses: MethodCall[];
   createdIds?: Record<string, string>;
   sessionState: string;
 }
 
-interface Ctx {
-  cfg: AppConfig;
-  pool: ImapPool;
-  store: Store;
-  account: AccountRow;
-  dispatcher: PushDispatcher;
+/** Handlers are bound by the server; dispatch does not know their transport. */
+export type MethodTable = Readonly<Record<string, (args: Record<string, unknown>) => Promise<unknown>>>;
+
+export interface DispatchContext {
+  methods: MethodTable;
+  maxCallsInRequest: number;
+  /** The session's `maxObjectsInGet` and `maxObjectsInSet`, enforced before a method runs. */
+  maxObjectsInGet?: number;
+  maxObjectsInSet?: number;
+  sessionState: string;
 }
 
-type Handler = (args: Record<string, unknown>, ctx: Ctx) => Promise<unknown>;
+const countList = (v: unknown) => (Array.isArray(v) ? v.length : 0);
+const countMap = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v).length : 0);
 
-export function makeMethodTable(): Record<string, Handler> {
-  return {
-    "Core/echo": async (a) => a,
-    // RFC 8620 §6.3: Blob/copy. The proxy doesn't (yet) cross account
-    // boundaries — IMAP namespaces don't share — so we surface that limitation
-    // as the spec-defined error. Same-account copies are also forbidden by
-    // §6.3 and must return invalidArguments.
-    "Blob/copy": async (a) => {
-      const args = a as { fromAccountId?: string; accountId?: string };
-      if (!args.fromAccountId || !args.accountId) {
-        throw invalidArguments("fromAccountId and accountId are required");
-      }
-      if (args.fromAccountId === args.accountId) {
-        throw invalidArguments("fromAccountId must differ from accountId");
-      }
-      throw new JmapError(
-        "fromAccountNotFound",
-        "cross-account Blob/copy is not supported by the IMAP backend",
-      );
-    },
-    // Stubs for capabilities we don't advertise but the UI may probe anyway.
-    // Returning an empty result is more graceful than `unknownMethod`, which
-    // some clients treat as a fatal protocol error.
-    "Quota/get": async (a) => ({
-      accountId: (a as { accountId?: string }).accountId ?? "",
-      state: "0",
-      list: [],
-      notFound: ((a as { ids?: string[] | null }).ids ?? []) as string[],
-    }),
-    "AddressBook/get": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      if (!contactsAvailable(provider)) {
-        return {
-          accountId: (a as { accountId?: string }).accountId ?? String(c.account.id),
-          state: "0",
-          list: [],
-          notFound: ((a as { ids?: string[] | null }).ids ?? []) as string[],
-        };
-      }
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return addressBookGet(a as never, { account: c.account, provider, creds });
-    },
-    "AddressBook/set": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return addressBookSet(a as never, { account: c.account, provider, creds });
-    },
-    "AddressBook/changes": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return addressBookChanges(a as never, { account: c.account, provider, creds });
-    },
-    "ContactCard/get": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      if (!contactsAvailable(provider)) {
-        return {
-          accountId: (a as { accountId?: string }).accountId ?? String(c.account.id),
-          state: "0",
-          list: [],
-          notFound: ((a as { ids?: string[] | null }).ids ?? []) as string[],
-        };
-      }
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return contactCardGet(a as never, { account: c.account, provider, creds });
-    },
-    "ContactCard/query": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      if (!contactsAvailable(provider)) {
-        return {
-          accountId: (a as { accountId?: string }).accountId ?? String(c.account.id),
-          queryState: "0",
-          canCalculateChanges: false,
-          position: 0,
-          total: 0,
-          ids: [],
-        };
-      }
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return contactCardQuery(a as never, { account: c.account, provider, creds });
-    },
-    "ContactCard/set": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return contactCardSet(a as never, { account: c.account, provider, creds });
-    },
-    "ContactCard/changes": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return contactCardChanges(a as never, { account: c.account, provider, creds });
-    },
-    "ContactCard/queryChanges": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return contactCardQueryChanges(a as never, { account: c.account, provider, creds });
-    },
-    "Mailbox/get": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        mailboxGet(a as never, { account: c.account, client, store: c.store }),
-      ),
-    "Mailbox/query": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        mailboxQuery(a as never, { account: c.account, client, store: c.store }),
-      ),
-    "Mailbox/queryChanges": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        mailboxQueryChanges(a as never, { account: c.account, client, store: c.store }),
-      ),
-    "Mailbox/changes": async (a, c) =>
-      mailboxChanges(a as never, { account: c.account, store: c.store }),
-    "Mailbox/set": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        mailboxSet(a as never, { account: c.account, client, store: c.store }),
-      ),
-    "Email/query": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        emailQuery(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-      ),
-    "Email/get": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        emailGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-      ),
-    "Email/set": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        emailSet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-      ),
-    "Email/changes": async (a, c) =>
-      emailChanges(a as never, { account: c.account, store: c.store }),
-    "Email/queryChanges": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        emailQueryChanges(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-      ),
-    "Email/copy": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        emailCopy(a as never, { account: c.account, client, store: c.store }),
-      ),
-    "Email/import": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        emailImport(a as never, { account: c.account, client, store: c.store }),
-      ),
-    "Email/parse": async (a, c) =>
-      emailParse(a as never, { account: c.account, store: c.store }),
-    "SearchSnippet/get": async (a, c) =>
-      searchSnippetGet(a as never, { account: c.account }),
-    "Thread/get": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        threadGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-      ),
-    "Thread/changes": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        threadChanges(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-      ),
-    "PushSubscription/get": async (a, c) =>
-      pushSubscriptionGet(a as never, { account: c.account, store: c.store, dispatcher: c.dispatcher }),
-    "PushSubscription/set": async (a, c) =>
-      pushSubscriptionSet(a as never, { account: c.account, store: c.store, dispatcher: c.dispatcher }),
-    "EmailSubmission/get": async (a, c) =>
-      emailSubmissionGet(a as never, { account: c.account, store: c.store }),
-    "EmailSubmission/query": async (a, c) =>
-      emailSubmissionQuery(a as never, { account: c.account, store: c.store }),
-    "EmailSubmission/changes": async (a, c) =>
-      emailSubmissionChanges(a as never, { account: c.account, store: c.store }),
-    "EmailSubmission/set": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        emailSubmissionSet(a as never, {
-          cfg: c.cfg,
-          account: c.account,
-          client,
-          store: c.store,
-        }),
-      ),
-    "Identity/get": async (a, c) =>
-      identityGet(a as never, { account: c.account, store: c.store }),
-    "Identity/set": async (a, c) =>
-      identitySet(a as never, { account: c.account, store: c.store }),
-    "Identity/changes": async (a, c) =>
-      identityChanges(a as never, { account: c.account, store: c.store }),
-    "VacationResponse/get": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return vacationGet(a as never, { account: c.account, provider, creds, store: c.store });
-    },
-    "VacationResponse/set": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openCredentials(c.cfg.vaultKey, c.account.vault);
-      return vacationSet(a as never, { account: c.account, provider, creds, store: c.store });
-    },
-    "VacationResponse/changes": async (a, c) =>
-      vacationChanges(a as never, { account: c.account, store: c.store }),
-  };
+/**
+ * RFC 8620 §5.1 and §5.3: a call that names more objects than the session
+ * advertises is answered `requestTooLarge` before its method runs. Counted
+ * after result references are resolved. `ids: null` is left to the method.
+ */
+function checkObjectLimits(name: string, args: Record<string, unknown>, ctx: DispatchContext): void {
+  if (ctx.maxObjectsInGet !== undefined) {
+    let n = 0;
+    if (name === "SearchSnippet/get") n = countList(args.emailIds);
+    else if (name.endsWith("/get")) n = countList(args.ids);
+    else if (name === "Email/parse") n = countList(args.blobIds);
+    if (n > ctx.maxObjectsInGet) {
+      throw new JmapError("requestTooLarge", `${n} objects in one ${name}; maxObjectsInGet is ${ctx.maxObjectsInGet}`);
+    }
+  }
+  if (ctx.maxObjectsInSet !== undefined) {
+    let n = 0;
+    if (name.endsWith("/set")) n = countMap(args.create) + countMap(args.update) + countList(args.destroy);
+    else if (name.endsWith("/copy")) n = countMap(args.create);
+    else if (name === "Email/import") n = countMap(args.emails);
+    if (n > ctx.maxObjectsInSet) {
+      throw new JmapError("requestTooLarge", `${n} objects in one ${name}; maxObjectsInSet is ${ctx.maxObjectsInSet}`);
+    }
+  }
 }
-
-const TABLE = makeMethodTable();
 
 // RFC 8620 §3.6.1: each method requires a specific capability in `using`. If
 // the client didn't request it, the server returns `unknownMethod` for that
@@ -290,6 +116,7 @@ const METHOD_CAPABILITY: Record<string, string> = {
   "Email/parse": "urn:ietf:params:jmap:mail",
   "SearchSnippet/get": "urn:ietf:params:jmap:mail",
   "Thread/get": "urn:ietf:params:jmap:mail",
+  "Keyword/get": "https://bulwarkmail.com/ns/jmap/keywords",
   "Thread/changes": "urn:ietf:params:jmap:mail",
   "Identity/get": "urn:ietf:params:jmap:submission",
   "Identity/set": "urn:ietf:params:jmap:submission",
@@ -316,6 +143,7 @@ const METHOD_CAPABILITY: Record<string, string> = {
 // paid the sum of three unrelated transports' latency instead of the maximum.
 const PARALLEL_SAFE_METHODS = new Set([
   "Core/echo",
+  "Keyword/get",
   "Quota/get",
   "Mailbox/get",
   "Mailbox/query",
@@ -342,6 +170,14 @@ const PARALLEL_SAFE_METHODS = new Set([
   "ContactCard/query",
   "ContactCard/changes",
   "ContactCard/queryChanges",
+  "Calendar/get",
+  "CalendarEvent/get",
+  "CalendarEvent/query",
+  "CalendarEvent/changes",
+  "CalendarEvent/parse",
+  "CalendarEventNotification/query",
+  "CalendarEventNotification/get",
+  "ParticipantIdentity/get",
   "PushSubscription/get",
 ]);
 
@@ -388,13 +224,16 @@ async function runCall(
   prior: Record<string, { name: string; result: unknown }>,
   createdIds: CreatedIds,
   using: Set<string>,
-  ctx: Ctx,
+  ctx: DispatchContext,
 ): Promise<CallOutcome> {
   const [name, rawArgs, callId] = call;
   const t0 = Date.now();
+  const trace = newTrace();
+  let shape: Record<string, unknown> | undefined;
   try {
     const args = resolveArgs(rawArgs, prior, createdIds) as Record<string, unknown>;
-    const handler = TABLE[name];
+    shape = describeArgs(args);
+    const handler = Object.hasOwn(ctx.methods, name) ? ctx.methods[name] : undefined;
     if (!handler) throw unknownMethod(name);
     const requiredCap = METHOD_CAPABILITY[name];
     if (requiredCap && !using.has(requiredCap)) {
@@ -403,9 +242,15 @@ async function runCall(
       // to the negotiated capability set.
       throw unknownMethod(name);
     }
-    const result = await handler(args, ctx);
+    checkObjectLimits(name, args, ctx);
+    const result = await runTraced(trace, () => handler(args));
     const ms = Date.now() - t0;
-    if (ms >= 250) log.info({ method: name, callId, ms }, "jmap method slow");
+    // What was asked and where the time went, so a slow call names its cause.
+    if (ms >= 250)
+      log.info(
+        { method: name, callId, ms, args: shape, upstream: describeTrace(trace) },
+        "jmap method slow",
+      );
 
     // RFC 8621 §7.3: EmailSubmission/set's `onSuccessUpdateEmail` /
     // `onSuccessDestroyEmail` produce an implicit Email/set response alongside
@@ -419,7 +264,10 @@ async function runCall(
     return { name, result, sideResponses: null };
   } catch (e) {
     const ms = Date.now() - t0;
-    log.warn({ method: name, callId, ms, err: (e as Error).message }, "jmap method error");
+    log.warn(
+      { method: name, callId, ms, err: (e as Error).message, args: shape, upstream: describeTrace(trace) },
+      "jmap method error",
+    );
     const result =
       e instanceof JmapError
         ? e.toMethodError()
@@ -428,9 +276,9 @@ async function runCall(
   }
 }
 
-export async function dispatch(env: RequestEnvelope, ctx: Ctx): Promise<ResponseEnvelope> {
-  if (!Array.isArray(env.methodCalls)) throw invalidArguments("methodCalls must be an array");
-  if (env.methodCalls.length > ctx.cfg.limits.maxCallsInRequest) {
+export async function dispatch(env: RequestEnvelope, ctx: DispatchContext): Promise<ResponseEnvelope> {
+  if (!isRequestEnvelope(env)) throw new JmapError("notRequest", NOT_REQUEST_PROBLEM.detail);
+  if (env.methodCalls.length > ctx.maxCallsInRequest) {
     throw invalidArguments("too many method calls");
   }
   const using = new Set(env.using ?? []);
@@ -491,6 +339,6 @@ export async function dispatch(env: RequestEnvelope, ctx: Ctx): Promise<Response
   return {
     methodResponses: responses,
     createdIds: Object.keys(createdIdsOut).length ? createdIdsOut : undefined,
-    sessionState: `s${ctx.account.id}`,
+    sessionState: ctx.sessionState,
   };
 }

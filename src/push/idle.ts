@@ -1,5 +1,8 @@
 // Holds one dedicated IMAP connection per account that has at least one
-// verified PushSubscription. The connection sits in INBOX with IDLE running,
+// verified PushSubscription or an open event stream (/jmap/eventsource). After
+// an account's last stream closes the connection stays for STREAM_GRACE_MS, so
+// a client that reconnects (closeafter=state ends the stream after every event)
+// doesn't cost a new IMAP login each time. The connection sits in INBOX with IDLE running,
 // so EXISTS/EXPUNGE/FETCH-FLAGS untaggeds wake us as soon as the server emits
 // them — no client polling, no cron, no second JMAP request. New arrivals
 // bump `email_delivery` (the type the webmail subscribes to for system
@@ -13,10 +16,10 @@
 
 import { ImapFlow } from "imapflow";
 import type { Credentials } from "../auth/credentials.js";
-import { openCredentials } from "../auth/credentials.js";
+import { openAccountCredentials } from "../auth/credentials.js";
 import { resolveProvider } from "../auth/providers.js";
-import { openImap } from "../imap/client.js";
-import type { Store, AccountRow } from "../state/store.js";
+import { isCredentialRefusal, openImap } from "../imap/client.js";
+import { nextStoredAttemptAt, type Store, type AccountRow } from "../state/store.js";
 import type { AppConfig } from "../util/config.js";
 import { log } from "../util/log.js";
 
@@ -31,6 +34,14 @@ const RECONNECT_MAX_MS = 60_000;
 // IDLE before that to keep the channel alive.
 const IDLE_REFRESH_MS = 25 * 60_000;
 
+/** How long the worker of an account stays after its last event stream closed. */
+export const STREAM_GRACE_MS = 2 * 60_000;
+
+/** The accounts with open event streams, as the EventSourceHub knows them. */
+export interface StreamAccounts {
+  accountsWithStreams(): number[];
+}
+
 // imapflow's IDLE helper is fire-and-await: it returns when IDLE ends. We
 // kick it off in the background and rotate before the server times us out.
 interface Worker {
@@ -43,16 +54,26 @@ interface Worker {
 
 export class PushIdleManager {
   private workers = new Map<number, Worker>();
+  // Accounts whose last event stream closed less than STREAM_GRACE_MS ago.
+  private lingering = new Map<number, NodeJS.Timeout>();
 
   constructor(
     private cfg: AppConfig,
     private store: Store,
+    private streams: StreamAccounts | null = null,
+    private streamGraceMs = STREAM_GRACE_MS,
   ) {}
 
-  // Compute the desired set from the DB and converge `workers` onto it.
-  // Idempotent — safe to call any time the subscription set changes.
+  // Compute the desired set from the DB and the open streams, and converge
+  // `workers` onto it. Idempotent — safe to call any time either set changes.
   async sync(): Promise<void> {
     const desired = new Set(this.store.accountsWithActivePushSubs());
+    for (const accountId of [...(this.streams?.accountsWithStreams() ?? []), ...this.lingering.keys()]) {
+      if (desired.has(accountId)) continue;
+      // Same rule as for push subscriptions: no worker on refused credentials.
+      const row = this.store.getAccountById(accountId);
+      if (row && !row.cred_refused) desired.add(accountId);
+    }
 
     // Drop workers for accounts that no longer need one.
     for (const [accountId, worker] of this.workers) {
@@ -75,7 +96,36 @@ export class PushIdleManager {
     void this.sync();
   };
 
+  // Hook the EventSourceHub fires when an account's first stream opens or its
+  // last one closes.
+  onStreamsChange = (accountId: number, open: boolean): void => {
+    const timer = this.lingering.get(accountId);
+    if (timer) clearTimeout(timer);
+    if (open) {
+      this.lingering.delete(accountId);
+    } else {
+      const t = setTimeout(() => {
+        if (this.lingering.get(accountId) !== t) return;
+        this.lingering.delete(accountId);
+        void this.sync();
+      }, this.streamGraceMs);
+      t.unref?.();
+      this.lingering.set(accountId, t);
+    }
+    void this.sync();
+  };
+
+  // The account's stored credentials changed, or a login cleared their refused
+  // mark: a worker logged in with the old ones starts over with the new ones,
+  // and an account whose worker had stopped gets one again.
+  onCredentialsChanged = (accountId: number): void => {
+    const worker = this.workers.get(accountId);
+    void (worker ? this.stop(accountId, worker) : Promise.resolve()).then(() => this.sync());
+  };
+
   async closeAll(): Promise<void> {
+    for (const timer of this.lingering.values()) clearTimeout(timer);
+    this.lingering.clear();
     for (const [accountId, worker] of this.workers) {
       await this.stop(accountId, worker);
     }
@@ -94,8 +144,21 @@ export class PushIdleManager {
     this.workers.set(accountId, worker);
     this.connect(account, worker).catch((err) => {
       log.warn({ accountId, err: (err as Error).message }, "idle: initial connect failed");
-      this.scheduleReconnect(account, worker);
+      this.afterFailure(account, worker, err);
     });
+  }
+
+  // A refusal of the stored credentials counts towards the account's refused
+  // mark; once it is set the worker stops for good, and only a successful
+  // login (which clears the mark) brings it back. Anything else is retried
+  // with backoff.
+  private afterFailure(account: AccountRow, worker: Worker, err: unknown): void {
+    if (err instanceof StoredCredentialsRefused) {
+      log.warn({ accountId: account.id }, "idle: stored credentials refused; stopped until the next successful login");
+      void this.stop(account.id, worker);
+      return;
+    }
+    this.scheduleReconnect(account, worker);
   }
 
   private async stop(accountId: number, worker: Worker): Promise<void> {
@@ -110,14 +173,30 @@ export class PushIdleManager {
       }
       worker.client = null;
     }
-    this.workers.delete(accountId);
+    // A replacement may have started meanwhile; leave it in place.
+    if (this.workers.get(accountId) === worker) this.workers.delete(accountId);
   }
 
   private async connect(account: AccountRow, worker: Worker): Promise<void> {
     if (worker.closing) return;
-    const provider = resolveProvider(this.cfg, account.kind);
-    const creds: Credentials = await openCredentials(this.cfg.vaultKey, account.vault);
-    const client = await openImap({ provider, creds });
+    // The row as it is now: the credentials may have changed, or been refused,
+    // since the worker started.
+    const current = this.store.getAccountById(account.id);
+    if (!current || current.cred_refused) throw new StoredCredentialsRefused();
+    // After a refusal the next try waits its turn; scheduleReconnect waits for it.
+    if (Date.now() < nextStoredAttemptAt(current)) throw new Error("stored credentials refused; trying again later");
+    const provider = resolveProvider(this.cfg, current.kind);
+    const creds: Credentials = await openAccountCredentials(this.cfg.vaultKey, current);
+    let client: ImapFlow;
+    try {
+      client = await openImap({ provider, creds });
+    } catch (err) {
+      if (isCredentialRefusal(err) && this.store.noteCredentialRefusal(current.id, current.cred_gen)) {
+        throw new StoredCredentialsRefused();
+      }
+      throw err;
+    }
+    if (current.cred_refusals > 0) this.store.noteCredentialSuccess(current.id);
 
     // imapflow's `'exists'` event tells us the post-mutation count + the
     // previous count. A higher count is a true new arrival; equal/lower
@@ -195,15 +274,25 @@ export class PushIdleManager {
   private scheduleReconnect(account: AccountRow, worker: Worker): void {
     if (worker.closing) return;
     if (worker.reconnectTimer) clearTimeout(worker.reconnectTimer);
-    const delay = worker.backoffMs;
+    // Not before the stored credentials may be tried again after a refusal.
+    const row = this.store.getAccountById(account.id);
+    const resting = row ? nextStoredAttemptAt(row) - Date.now() : 0;
+    const delay = Math.max(worker.backoffMs, resting);
     worker.backoffMs = Math.min(worker.backoffMs * 2, RECONNECT_MAX_MS);
     log.info({ accountId: account.id, delayMs: delay }, "idle: scheduling reconnect");
     worker.reconnectTimer = setTimeout(() => {
       worker.reconnectTimer = null;
       this.connect(account, worker).catch((err) => {
         log.warn({ accountId: account.id, err: (err as Error).message }, "idle: reconnect failed");
-        this.scheduleReconnect(account, worker);
+        this.afterFailure(account, worker, err);
       });
     }, delay);
+  }
+}
+
+/** The account's stored credentials are marked refused: no further login with them. */
+class StoredCredentialsRefused extends Error {
+  constructor() {
+    super("stored credentials refused by the mail server");
   }
 }

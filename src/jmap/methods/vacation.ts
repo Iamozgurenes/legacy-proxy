@@ -1,10 +1,10 @@
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ProviderConfig } from "../../util/config.js";
 import { encodeCounterState } from "../../state/states.js";
-import { accountNotFound, forbidden } from "../errors.js";
+import { JmapError, accountNotFound, forbidden } from "../errors.js";
 import { SieveClient } from "../../sieve/client.js";
 import type { Credentials } from "../../auth/credentials.js";
-import { readVacation, writeVacation, type VacationProps } from "../../sieve/vacation.js";
+import { generateScript, readVacation, writeVacation, type VacationProps } from "../../sieve/vacation.js";
 import { changesOrCannotCalculate, type ChangesResponse } from "./_shared.js";
 
 function vacationState(store: Store, accountId: number): string {
@@ -99,26 +99,70 @@ export async function vacationGet(
   };
 }
 
+const PATCHABLE = ["isEnabled", "fromDate", "toDate", "subject", "textBody", "htmlBody"] as const;
+
+/**
+ * `cur` with the patch applied (RFC 8620 §5.3): a property the patch does not
+ * name keeps its value, and null puts it back to its default.
+ */
+function patched(cur: VacationProps, patch: Partial<VacationProps>): VacationProps {
+  const next: VacationProps = { ...cur };
+  for (const key of PATCHABLE) {
+    if (!(key in patch)) continue;
+    if (key === "isEnabled") next.isEnabled = patch.isEnabled ?? false;
+    else next[key] = patch[key] ?? null;
+  }
+  return next;
+}
+
+const BLANK: VacationProps = { isEnabled: false, fromDate: null, toDate: null, subject: null, textBody: null, htmlBody: null };
+
 export async function vacationSet(
-  args: { accountId: string; update?: Record<string, Partial<VacationProps>> },
+  args: { accountId: string; update?: Record<string, Partial<VacationProps>> | null },
   ctx: { account: AccountRow; provider: ProviderConfig; creds: Credentials; store: Store },
 ) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   if (!ctx.provider.sieve) throw forbidden();
   const oldState = vacationState(ctx.store, ctx.account.id);
-  const next = args.update?.singleton ?? {};
-  const v: VacationProps = {
-    isEnabled: next.isEnabled ?? false,
-    fromDate: next.fromDate ?? null,
-    toDate: next.toDate ?? null,
-    subject: next.subject ?? null,
-    textBody: next.textBody ?? null,
-    htmlBody: next.htmlBody ?? null,
-  };
+  const patch = args.update?.singleton;
+  // There is one VacationResponse, "singleton" (RFC 8621 §8): any other id names nothing.
+  const strangers = Object.keys(args.update ?? {}).filter((id) => id !== "singleton");
+  const notFound = strangers.length ? Object.fromEntries(strangers.map((id) => [id, { type: "notFound" }])) : null;
+  // Nothing asked of the singleton: nothing to write.
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    return { accountId: args.accountId, oldState, newState: oldState, updated: null, ...(notFound ? { notUpdated: notFound } : {}) };
+  }
+  // A value the script can't carry (a date that isn't one, a start after the
+  // end) is a SetError for the singleton. What the patch brings is checked on
+  // its own first, so a value wrong by itself is found before any ManageSieve
+  // session; the patch applied to the stored response is checked again when
+  // it is written.
+  const refused = (e: unknown) =>
+    e instanceof JmapError && e.type === "invalidProperties"
+      ? { accountId: args.accountId, oldState, newState: oldState, updated: null, notUpdated: { ...notFound, singleton: e.toMethodError() } }
+      : null;
+  try {
+    generateScript(patched(BLANK, patch));
+  } catch (e) {
+    const answer = refused(e);
+    if (answer) return answer;
+    throw e;
+  }
   const c = new SieveClient({ ...ctx.provider.sieve, creds: ctx.creds });
   await c.connect();
   try {
-    await writeVacation(c, v);
+    // The stored response is read from the server, not from the cache: what
+    // is written back must not be older than what the server holds. A read
+    // that fails fails the call, or blanks would be written over the message.
+    const complete = PATCHABLE.every((key) => key in patch);
+    const v = patched(complete ? BLANK : await readVacation(c, true), patch);
+    try {
+      await writeVacation(c, v);
+    } catch (e) {
+      const answer = refused(e);
+      if (answer) return answer;
+      throw e;
+    }
     ctx.store.bumpState(ctx.account.id, "vacation");
     // Write through: we just wrote `v`, so the next read is free. Cache after
     // the bump so the entry carries the new counter.
@@ -128,6 +172,7 @@ export async function vacationSet(
       oldState,
       newState: vacationState(ctx.store, ctx.account.id),
       updated: { singleton: null },
+      ...(notFound ? { notUpdated: notFound } : {}),
     };
   } finally {
     await c.logout();

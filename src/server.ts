@@ -1,24 +1,54 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { Transform, pipeline, type Readable } from "node:stream";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import compress from "@fastify/compress";
-import { loadConfig } from "./util/config.js";
+import { loadConfig, type AppConfig, type ProviderConfig } from "./util/config.js";
 import { log } from "./util/log.js";
+import { corsOptions, fromBrowser } from "./util/cors.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
-import { resolveProvider, resolveProviderName } from "./auth/providers.js";
-import { sealCredentials, openCredentials, type Credentials } from "./auth/credentials.js";
-import { makeSession, signSession, verifySession } from "./auth/session.js";
+import { emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider } from "./auth/providers.js";
+import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js";
+import { sealCredentials, openCredentials, openAccountCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
+import {
+  credentialTag,
+  generationValid,
+  makeSession,
+  sessionGeneration,
+  signSession,
+  verifySession,
+  type SessionToken,
+} from "./auth/session.js";
+import { blobCacheLimits, configureBlobCache } from "./jmap/blobs.js";
 import { buildSession } from "./jmap/session.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
-import { dispatch, type RequestEnvelope } from "./jmap/router.js";
-import { EventSourceHub } from "./jmap/eventsource.js";
-import { openImap } from "./imap/client.js";
+import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
+import { makeLegacyMethods } from "./backends/legacy.js";
+import { EventSourceHub, type StreamSession } from "./jmap/eventsource.js";
+import { imapErrorDetails, isCredentialRefusal, openImap } from "./imap/client.js";
+import { LoginLimiter } from "./auth/loginLimit.js";
+import { StoredPasswordChecks, type CheckAttemptResult } from "./auth/storedCheck.js";
+import { BasicLoginCache } from "./auth/basicCache.js";
+import { LOGIN_GRANT_HEADER, LoginGrants } from "./auth/loginGrant.js";
 import { PushDispatcher } from "./push/dispatcher.js";
 import { PushIdleManager } from "./push/idle.js";
+import { CalendarWatcher } from "./push/calendar-watch.js";
+import { calendarEventState, calendarsAvailable, isKnownEventState, lastServedEventState } from "./jmap/methods/calendars.js";
 
-const cfg = loadConfig();
+import { loadGmailConfig } from "./gmail/config.js";
+import { GmailStore } from "./gmail/store.js";
+import { GmailConnection } from "./gmail/connection.js";
+import { isBridgeSecret, registerGmailBackend } from "./gmail/backend.js";
+import { registerGmailRoutes } from "./gmail/routes.js";
+
+const cfg = loadConfigOrExit();
+const gmailConfig = loadGmailConfig(cfg.publicUrl);
+
+// HttpOnly cookie sessions for the operator's own webmail (fork addition).
+// Only origins listed in COOKIE_AUTH_ORIGINS may log in, log out or call JMAP
+// with the cookie; everyone else keeps using Bearer/Basic as upstream does.
 const COOKIE_SESSION_NAME = "legacy_proxy_session";
 const COOKIE_SESSION_MAX_AGE = 60 * 60 * 24 * 30;
 const MAX_COOKIE_SESSION_SLOTS = 5;
@@ -43,7 +73,7 @@ function isCookieOriginAllowed(headers: Record<string, string | string[] | undef
   return origin !== null && cfg.cookieAuthOrigins.includes(origin);
 }
 
-function readCookie(headers: Record<string, string | string[] | undefined>, name: string): string | null {
+function readSessionCookie(headers: Record<string, string | string[] | undefined>, name: string): string | null {
   const raw = headers.cookie;
   if (typeof raw !== "string") return null;
   for (const part of raw.split(";")) {
@@ -56,6 +86,17 @@ function readCookie(headers: Record<string, string | string[] | undefined>, name
     }
   }
   return null;
+}
+
+/** The session token in the cookie of the slot the request names, when its origin may use cookies. */
+function cookieSessionToken(headers: Record<string, string | string[] | undefined>, slot?: number): string | null {
+  if (!isCookieOriginAllowed(headers)) return null;
+  let s = slot;
+  if (s === undefined) {
+    const rawSlot = headers["x-jmap-cookie-slot"];
+    s = typeof rawSlot === "string" ? Number(rawSlot) : 0;
+  }
+  return readSessionCookie(headers, cookieSessionName(cookieSessionSlot(s))) || null;
 }
 
 function sessionCookie(token: string, persistent: boolean, slot: number): string {
@@ -71,11 +112,23 @@ function sessionCookie(token: string, persistent: boolean, slot: number): string
   return `${cookieSessionName(slot)}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=${sameSite}${secure}${maxAge}`;
 }
 
-const store = new Store(cfg.dataDir);
+// Every database the proxy uses is checked against VAULT_KEY before any is
+// opened, so a mistyped key changes no file.
+openOrExit(() => {
+  Store.verifyVaultKey(cfg.dataDir, cfg.vaultKey);
+  if (gmailConfig) GmailStore.verifyVaultKey(cfg.dataDir, cfg.vaultKey);
+});
+const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
+configureBlobCache(cfg.blobCache);
+// Mail servers of email domains providers.json does not list, when DISCOVERY
+// is set. Those a login proved were kept in the database and serve their
+// accounts again after a restart.
+const discovery = new ProviderDiscovery(cfg.discovery ?? { sources: [], allowedHosts: [] });
+if (discovery.enabled) loadDiscoveredProviders();
 const pool = new ImapPool(cfg, store);
 const hub = new EventSourceHub();
 const dispatcher = new PushDispatcher(store, hub, (id) => store.getAccountById(id));
-const idleManager = new PushIdleManager(cfg, store);
+const idleManager = new PushIdleManager(cfg, store, hub);
 
 // Hook the store so every counter bump (Email/set, Mailbox/set, IDLE arrival,
 // EmailSubmission/set...) feeds the same fan-out path. The dispatcher
@@ -87,6 +140,35 @@ store.setStateListener((accountId, kind, state) => dispatcher.onBump(accountId, 
 // changed so it can spin up or tear down INBOX IDLE workers without needing
 // to sweep the DB on every JMAP call.
 dispatcher.setHooks({ onSubscriberChange: idleManager.onSubscriberChange });
+// Open event streams want new mail as it arrives too, so they keep the
+// account's IDLE worker running as well.
+hub.setStreamsListener(idleManager.onStreamsChange);
+
+// Passwords the mail server accepted next to the stored one, by account and
+// credential tag, until when (epoch ms). A second device's password then
+// costs one login per cache lifetime, not a check of the stored one each
+// time. Forgotten when the account's credentials change.
+const confirmedAlongside = new Map<number, Map<string, number>>();
+const CONFIRMED_ALONGSIDE_MS = 60 * 60_000;
+
+// Attempts of the open checks of stored passwords (see recordSignIn), and what
+// happens to a check that has no answer after a day.
+const checks = new StoredPasswordChecks((accountId) => runCheckAttempt(accountId), {
+  expire: (accountId) => expireCheck(accountId),
+});
+
+// When an account's credential generation moves, nothing logged in with the
+// old credentials keeps serving it: pooled connections close, the IDLE worker
+// starts over, and event streams of sessions that are no longer valid end.
+// Cached Basic logins check the generation themselves.
+store.setCredentialListener((accountId) => {
+  confirmedAlongside.delete(accountId);
+  const row = store.getAccountById(accountId);
+  if (!row?.cred_check_tag) checks.close(accountId);
+  hub.closeWhere(accountId, (s) => !row || !generationValid(s.gen, s.tag, row.cred_gen, row.cred_rotated_by));
+  pool.retire(accountId);
+  idleManager.onCredentialsChanged(accountId);
+});
 
 // Spin up idle workers for any verified subscription that survived a previous
 // run. Failure here is non-fatal (the next reconnect will try again), so we
@@ -96,43 +178,205 @@ void idleManager.sync().catch((err) =>
   log.warn({ err: (err as Error).message }, "idle: initial sync failed"),
 );
 
+// Calendar changes made elsewhere reach open event streams by polling; see
+// push/calendar-watch.ts. CALDAV_POLL_SECONDS sets the interval.
+const calendarWatcher = new CalendarWatcher({
+  intervalMs: cfg.caldavPollSeconds * 1000,
+  accounts: () => hub.accountIds(),
+  accountById: (id) => store.getAccountById(id),
+  stateOf: async (account) => {
+    const provider = resolveProvider(cfg, account.kind);
+    if (!calendarsAvailable(provider)) return null;
+    const creds = await openAccountCredentials(cfg.vaultKey, account);
+    const state = await calendarEventState({ account, provider, creds });
+    return isKnownEventState(state) ? state : null;
+  },
+  served: lastServedEventState,
+  publish: (account, state) =>
+    hub.publish(account, { "@type": "StateChange", changed: { [String(account.id)]: { CalendarEvent: state } } }),
+});
+calendarWatcher.start();
+
 const app = Fastify({
   loggerInstance: log,
   bodyLimit: cfg.limits.maxSizeRequest,
   disableRequestLogging: false,
-  // The download route carries the attachment filename as a path segment.
-  // Fastify's default 100-char param limit is measured on the still
-  // percent-encoded segment, so a long Turkish filename (each ç/ş/ü is 6
-  // chars, each space 3) 404s before reaching the handler.
+  // Behind a reverse proxy the socket address is the proxy's; TRUST_PROXY names
+  // the proxy by address or range, so `req.ip` is the client it forwarded,
+  // which the login limits count by.
+  trustProxy: cfg.trustProxy.length > 0 ? cfg.trustProxy : false,
+  // The download URL carries the attachment's file name as a path segment.
+  // Fastify's default cap of 100 characters answers longer ones with a 404,
+  // which a client shows as an empty attached message; percent-encoding
+  // triples non-ASCII names, so leave room for a 255-byte name.
+  // Fork: 2048 rather than upstream's 1024 -- long Turkish file names (each
+  // ç/ş/ü is 6 chars once percent-encoded) still 404'd at 1024 in practice.
   routerOptions: { maxParamLength: 2048 },
 });
 
-await app.register(cors, { origin: true, credentials: true });
+// Fork: Allow-Credentials lets the cookie-session webmail (COOKIE_AUTH_ORIGINS)
+// send its HttpOnly cookie cross-origin. Only those origins get it; every other
+// origin is answered exactly as upstream answers it.
+await app.register(cors, {
+  delegator: (req, cb) => cb(null, { ...corsOptions, credentials: isCookieOriginAllowed(req.headers) }),
+});
 // JMAP responses with bodyValues are large, highly compressible JSON —
 // hundreds of KB shrink to tens. The SSE route is unaffected: it writes to
 // reply.raw directly, bypassing the onSend hook this plugin uses.
 await app.register(compress, { global: true, threshold: 1024 });
 
-app.get("/healthz", async () => ({ ok: true }));
+// Failed logins by callers without a session are counted before anything
+// reaches the mail server (see auth/loginLimit.ts).
+const logins = new LoginLimiter();
+
+// With LOGIN_GRANT_SECRET set, an address without an account here signs in
+// only with a grant from the operator's webmail (auth/loginGrant.ts).
+const grants = cfg.loginGrantSecret ? new LoginGrants(cfg.loginGrantSecret, cfg.publicUrl) : null;
+
+/**
+ * True after logging it when the login of `username` is refused for want of
+ * a grant: a new address without a valid one. Runs before the provider is
+ * looked up, so a refused caller reaches no mail server and no discovery.
+ */
+function grantMissing(headers: Record<string, string | string[] | undefined>, username: string): boolean {
+  if (!grants || store.hasAccountForUsername(username)) return false;
+  const check = grants.check(headers[LOGIN_GRANT_HEADER], username);
+  if (!check.ok) {
+    log.warn(
+      { reason: check.reason },
+      "login refused: an address without an account needs a login grant from the operator's webmail (LOGIN_GRANT_SECRET)",
+    );
+    return true;
+  }
+  log.info({ username, grantedTo: check.claims.pri || null }, "new account admitted with a login grant");
+  return false;
+}
+
+const gmailStore = gmailConfig ? openOrExit(() => new GmailStore(cfg.dataDir, cfg.vaultKey)) : null;
+// Operational counters only (no addresses, subjects or bodies): pending/uncertain sends are the ones to watch.
+const gmailHooks: { push?: import("./gmail/push.js").GmailPush } = {};
+app.get("/healthz", async () => ({ ok: true, ...(gmailStore && gmailConfig?.schedule ? { gmailSchedule: gmailStore.scheduleStats() } : {}), ...(gmailHooks.push ? { gmailPush: gmailHooks.push.stats() } : {}) }));
+
+if (gmailConfig && gmailStore) {
+  const connection = new GmailConnection(gmailConfig, gmailStore);
+  registerGmailBackend(app, cfg, gmailConfig, gmailStore, connection, gmailHooks, undefined, logins);
+  await app.register(registerGmailRoutes, { config: gmailConfig, connection, store: gmailStore, tokens: gmailStore });
+  app.addHook("onClose", async () => gmailStore.close());
+}
+
+function sendLimited(
+  reply: import("fastify").FastifyReply,
+  gate: { status: 429 | 503; retryAfterSec: number; error?: string },
+) {
+  reply.header("Retry-After", String(gate.retryAfterSec));
+  return reply
+    .code(gate.status)
+    .send({ error: gate.error ?? (gate.status === 429 ? "too many failed logins" : "too many logins in progress") });
+}
+
+// Login names and secrets longer than this are not credentials anyone uses.
+const MAX_USERNAME_LENGTH = 512;
+const MAX_SECRET_LENGTH = 16_384;
+const LOGIN_MECHS = new Set(["PLAIN", "LOGIN", "XOAUTH2"]);
+
+interface LoginBody {
+  username: string;
+  password?: string;
+  accessToken?: string;
+  provider?: string;
+  mech?: "PLAIN" | "LOGIN" | "XOAUTH2";
+  /** Fork: answer with an HttpOnly cookie instead of a token in the body. */
+  cookieSession?: boolean;
+  rememberMe?: boolean;
+  slot?: number;
+}
+
+/** The `/api/login` body when every field has the expected type, else null. */
+function parseLoginBody(body: unknown): LoginBody | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const b = body as Record<string, unknown>;
+  const optional = (v: unknown, max: number) => v === undefined || (typeof v === "string" && v.length <= max);
+  if (typeof b.username !== "string" || b.username === "" || b.username.length > MAX_USERNAME_LENGTH) return null;
+  if (!optional(b.password, MAX_SECRET_LENGTH) || !optional(b.accessToken, MAX_SECRET_LENGTH)) return null;
+  if (b.provider !== undefined && (typeof b.provider !== "string" || !Object.hasOwn(cfg.providers, b.provider))) {
+    return null;
+  }
+  if (b.mech !== undefined && (typeof b.mech !== "string" || !LOGIN_MECHS.has(b.mech))) return null;
+  if (b.cookieSession !== undefined && typeof b.cookieSession !== "boolean") return null;
+  if (b.rememberMe !== undefined && typeof b.rememberMe !== "boolean") return null;
+  if (b.slot !== undefined && typeof b.slot !== "number") return null;
+  return b as unknown as LoginBody;
+}
+
+/**
+ * With the Gmail backend configured, a bridge secret is never a mail password:
+ * it is answered 401 and is not offered to an IMAP server.
+ */
+function bridgeSecretOffered(...secrets: (string | undefined)[]): boolean {
+  return !!gmailConfig && secrets.some((s) => isBridgeSecret(s));
+}
+
+/**
+ * The provider a login uses (see resolveLoginProvider), or null after
+ * logging that the email domain has none. Discovery runs here, so callers
+ * hold a login slot first: a caller can't make the proxy look up domains
+ * faster than the login limits allow.
+ */
+async function loginProvider(username: string, explicit?: string): Promise<LoginProvider | null> {
+  const found = await resolveLoginProvider(
+    cfg,
+    { explicit, username },
+    discovery.enabled ? (domain) => discovery.discover(domain) : undefined,
+  );
+  if (!found) {
+    log.warn(
+      { domain: emailDomain(username) ?? null, defaultProvider: cfg.defaultProvider, discovery: discovery.enabled },
+      discovery.enabled
+        ? "login refused: the email domain is not in providers.json, discovery found no usable mail servers, and DEFAULT_PROVIDER names no provider"
+        : "login refused: the email domain is not in providers.json and DEFAULT_PROVIDER names no provider",
+    );
+  }
+  return found;
+}
+
+/** After a login a discovered provider served succeeded: keep it for the domain's accounts. */
+function keepDiscovered(found: LoginProvider): void {
+  const discovered = found.provider.discovered;
+  if (!discovered || !cfg.discovered) return;
+  const json = JSON.stringify(found.provider);
+  const before = cfg.discovered.get(discovered.domain);
+  if (before && JSON.stringify(before) === json) return;
+  cfg.discovered.set(discovered.domain, structuredClone(found.provider));
+  try {
+    store.saveDiscoveredProvider(discovered.domain, json);
+  } catch (e) {
+    log.warn({ domain: discovered.domain, err: (e as Error).message }, "could not keep the discovered provider in the database");
+  }
+}
+
+/** Discovered providers kept by earlier logins, checked again against today's rules. */
+function loadDiscoveredProviders(): void {
+  let kept = 0;
+  for (const row of store.discoveredProviders()) {
+    const p = storedDiscoveredProvider(row.domain, row.config, cfg.discovery!);
+    if (!p) {
+      log.warn({ domain: row.domain }, "a kept discovered provider no longer passes the discovery rules; not used");
+      continue;
+    }
+    cfg.discovered?.set(row.domain, p);
+    kept++;
+  }
+  if (kept) log.info({ providers: kept }, "discovered providers kept by earlier logins loaded");
+}
 
 app.post("/api/login", async (req, reply) => {
-  const body = req.body as {
-    username: string;
-    password?: string;
-    accessToken?: string;
-    provider?: string;
-    mech?: "PLAIN" | "LOGIN" | "XOAUTH2";
-    cookieSession?: boolean;
-    rememberMe?: boolean;
-    slot?: number;
-  };
-  if (!body?.username) return reply.code(400).send({ error: "username required" });
+  const body = parseLoginBody(req.body);
+  if (!body) return reply.code(400).send({ error: "invalid login request" });
+  if (bridgeSecretOffered(body.password, body.accessToken)) return reply.code(401).send({ error: "auth failed" });
   if (body.cookieSession && !isCookieOriginAllowed(req.headers)) {
     return reply.code(403).send({ error: "cookie sessions are not allowed for this origin" });
   }
 
-  const providerName = resolveProviderName(cfg, { explicit: body.provider, username: body.username });
-  const provider = resolveProvider(cfg, providerName);
   const creds: Credentials = {
     mech: body.mech ?? (body.accessToken ? "XOAUTH2" : "PLAIN"),
     username: body.username,
@@ -140,31 +384,53 @@ app.post("/api/login", async (req, reply) => {
     accessToken: body.accessToken,
   };
 
+  const gate = await logins.begin(req.ip, body.username);
+  if (!gate.ok) return sendLimited(reply, gate);
+  if (grantMissing(req.headers, body.username)) {
+    gate.finish("refused");
+    return reply.code(401).send({ error: "auth failed" });
+  }
+  const found = await loginProvider(body.username, body.provider);
+  if (!found) {
+    // Like a refused password: a caller can't probe domains without limit.
+    gate.finish("refused");
+    return reply.code(401).send({ error: "auth failed" });
+  }
+  const { name: providerName, provider } = found;
   // verify by opening an IMAP session once
   let probe;
   try {
     probe = await openImap({ provider, creds });
   } catch (e) {
-    return reply.code(401).send({ error: "auth failed", detail: (e as Error).message });
+    gate.finish(isCredentialRefusal(e) ? "refused" : "error");
+    log.warn({ ...imapErrorDetails(e), provider: providerName }, "login IMAP probe failed");
+    // The mail server's answer stays in the log: a caller without a session learns only that it failed.
+    return reply.code(401).send({ error: "auth failed" });
   }
+  gate.finish("accepted");
+  keepDiscovered(found);
 
-  const vault = await sealCredentials(cfg.vaultKey, creds);
   const slug = `${providerName}:${body.username}`;
-  const account = store.upsertAccount({
-    slug,
-    kind: providerName,
-    host: provider.imap.host,
-    username: body.username,
-    vault,
-  });
+  const tag = credentialTag(cfg.vaultKey, creds);
+  const signedIn = await recordSignIn({ slug, providerName, provider, creds, tag });
+  if (!signedIn.ok) {
+    probe.logout().catch(() => {});
+    return sendLimited(reply, signedIn);
+  }
+  const account = signedIn.account;
   // Reuse the probe as the account's pooled connection instead of logging out
   // and paying a second TCP+TLS+LOGIN when the client's first JMAP call lands.
   pool.adopt(account, probe);
-  const token = signSession(cfg.sessionHmacKey, makeSession({
-    accountSlug: slug,
-    username: body.username,
-    ttlSec: body.rememberMe === true ? COOKIE_SESSION_MAX_AGE : undefined,
-  }));
+  const token = signSession(
+    cfg.sessionHmacKey,
+    makeSession({
+      accountSlug: slug,
+      username: body.username,
+      gen: account.cred_gen,
+      cf: tag,
+      ttlSec: body.rememberMe === true ? COOKIE_SESSION_MAX_AGE : undefined,
+    }),
+  );
   if (body.cookieSession) {
     reply.header("Set-Cookie", sessionCookie(token, body.rememberMe === true, cookieSessionSlot(body.slot)));
     return { accountId: String(account.id), apiUrl: `${cfg.publicUrl}/jmap` };
@@ -172,27 +438,281 @@ app.post("/api/login", async (req, reply) => {
   return { token, accountId: String(account.id), apiUrl: `${cfg.publicUrl}/jmap` };
 });
 
+// Ends the caller's own session token. Other sessions of the account, and the
+// account's stored credentials, stay as they are.
 app.post("/api/logout", async (req, reply) => {
-  if (!isCookieOriginAllowed(req.headers)) {
-    return reply.code(403).send({ error: "cookie sessions are not allowed for this origin" });
+  const h = req.headers["authorization"];
+  const bearer = typeof h === "string" && h.startsWith("Bearer ") ? h.slice("Bearer ".length).trim() : "";
+  if (!bearer && isCookieOriginAllowed(req.headers)) {
+    // Fork: cookie-session logout. The cookie is cleared whether or not the
+    // token in it is still valid, so a stale cookie never sticks around.
+    const rawSlot = (req.body as { slot?: unknown } | null | undefined)?.slot;
+    const slot = cookieSessionSlot(rawSlot);
+    const cookieToken = cookieSessionToken(req.headers, slot);
+    const session = cookieToken ? bearerSession(cookieToken) : null;
+    if (cookieToken && session) {
+      const hash = tokenHash(cookieToken);
+      store.endSession(hash, session.token.exp * 1000);
+      hub.closeWhere(session.account.id, (s) => s.tokenHash === hash);
+    }
+    reply.header("Set-Cookie", sessionCookie("", false, slot) + "; Max-Age=0");
+    return { ok: true };
   }
-  const body = (req.body ?? {}) as { slot?: number };
-  reply.header("Set-Cookie", sessionCookie("", false, cookieSessionSlot(body.slot)) + "; Max-Age=0");
-  return { ok: true };
+  const token = bearer;
+  const session = token ? bearerSession(token) : null;
+  if (!session) return send401(req, reply);
+  const hash = tokenHash(token);
+  store.endSession(hash, session.token.exp * 1000);
+  hub.closeWhere(session.account.id, (s) => s.tokenHash === hash);
+  return reply.code(204).send();
 });
+
+/**
+ * True when `a` and `b` are the same credentials: the same user name and
+ * password, or OAuth for the same user name. PLAIN and LOGIN are two ways to
+ * send the same password. An OAuth access token is not a password and renews
+ * by itself, so a new one alone does not count.
+ */
+function sameCredentials(a: Credentials, b: Credentials): boolean {
+  const oauth = (c: Credentials) => c.mech === "XOAUTH2";
+  return oauth(a) === oauth(b) && a.username === b.username && (a.password ?? null) === (b.password ?? null);
+}
+
+/**
+ * The credentials sealed in `vault` of the account row `slug`, or null when
+ * there are none or they can't be read (another VAULT_KEY, or sealed for
+ * another row).
+ */
+async function unsealed(slug: string, vault: Buffer | null | undefined): Promise<Credentials | null> {
+  if (!vault) return null;
+  try {
+    return await openCredentials(cfg.vaultKey, sealPlace.account(slug), vault);
+  } catch {
+    return null;
+  }
+}
+
+// Checks of an account's stored password. A sign-in that succeeds with a
+// password other than the stored one is answered at once and opens a check:
+// the stored password is tried at the mail server until the server accepts or
+// refuses it (auth/storedCheck.ts says when the attempts run).
+// - Refused: the new password replaced it. The credential generation moves;
+//   sessions made with the new password stay valid.
+// - Accepted: both are valid (one app password per device). Nothing moves and
+//   the stored password stays in place.
+// While the check is open the row holds the new password (see
+// store.openCredentialCheck) and only sessions made with it are served. Every
+// other session of the account waits for the answer while an attempt is due
+// within CHECK_WAIT_MS and is then judged, or is answered 503 with
+// Retry-After; push subscriptions made before the check get nothing (see
+// store.activePushSubscriptions). A sign-in with yet another password is
+// treated the same way; a sign-in with the stored password is itself the
+// answer "accepted"; a sign-in with the new password changes nothing. The
+// attempts are the proxy's own logins (LoginLimiter.beginOwn), so no client's
+// hold delays them. A check with no answer after CHECK_MAX_OPEN_MS counts as
+// refused. The check is kept in the database, so a restart resumes it and
+// holds the same sessions.
+
+const TRY_AGAIN = "try again later";
+
+/**
+ * Null when a session made with credentials tagged `tag` may be served, or a
+ * 503 while a check of the account's stored password is open and `tag` is not
+ * the password that opened it.
+ */
+async function holdForCheck(account: AccountRow, tag: string | undefined): Promise<AuthOutcome | null> {
+  if (!account.cred_check_tag || account.cred_check_tag === tag) return null;
+  resumeCheck(account);
+  const retryAfterSec = await checks.waitForAnswer(account.id);
+  const now = store.getAccountById(account.id);
+  if (!now?.cred_check_tag || now.cred_check_tag === tag) return null;
+  return { ok: false, status: 503, retryAfterSec: retryAfterSec ?? 1, error: TRY_AGAIN };
+}
+
+/** Run the attempts of the row's open check, if they don't run yet (after a restart). */
+function resumeCheck(row: AccountRow): void {
+  if (!row.cred_check_tag) return;
+  checks.open(row.id, {
+    attempts: row.cred_check_attempts ?? 0,
+    lastAt: row.cred_check_last ?? 0,
+    openedAt: row.cred_check_since ?? 0,
+  });
+}
+
+/** Record the answer to the row's open check; the row after it, or undefined when that check was closed already. */
+function answerCheck(row: AccountRow, answer: "accepted" | "refused"): AccountRow | undefined {
+  const answered = store.answerCredentialCheck(row.id, row.cred_check_since ?? 0, answer);
+  if (!answered) return undefined;
+  if (answer === "accepted" && row.cred_check_tag) confirmAlongside(row.id, row.cred_check_tag);
+  checks.close(row.id);
+  return answered;
+}
+
+/**
+ * A check that had no answer for CHECK_MAX_OPEN_MS counts as refused: the new
+ * password stays, sessions and subscriptions of the old one end, and a device
+ * that still has a valid old password signs in again (which checks the new one).
+ */
+function expireCheck(accountId: number): void {
+  const row = store.getAccountById(accountId);
+  if (!row?.cred_check_tag) return;
+  log.warn({ account: row.slug }, "stored password check had no answer for a day; the new password replaces it");
+  answerCheck(row, "refused");
+}
+
+/** One attempt of the open check of an account's stored password. */
+async function runCheckAttempt(accountId: number): Promise<CheckAttemptResult> {
+  const row = store.getAccountById(accountId);
+  if (!row?.cred_check_tag) return "answered";
+  store.noteCheckAttempt(accountId, row.cred_check_since ?? 0);
+  const checked = await unsealed(row.slug, row.cred_check_vault);
+  // Stored credentials that can't be read can't be checked: the new ones replace them.
+  if (!checked) {
+    answerCheck(row, "refused");
+    return "answered";
+  }
+  let provider: ProviderConfig;
+  try {
+    provider = resolveProvider(cfg, row.kind);
+  } catch {
+    return "unanswered";
+  }
+  // The proxy's own login with the password it holds: no client's address is
+  // counted for it or can hold it; it has login slots of its own.
+  const gate = await logins.beginOwn();
+  if (!gate.ok) return "unanswered";
+  let probe;
+  try {
+    probe = await openImap({ provider, creds: checked });
+  } catch (e) {
+    // Only a refusal of the credentials answers the check. A server that
+    // can't be reached, or answers "try again later" (UNAVAILABLE,
+    // CONTACTADMIN and the other codes isCredentialRefusal names), does not.
+    if (!isCredentialRefusal(e)) {
+      gate.finish("error");
+      log.info({ account: row.slug, ...imapErrorDetails(e) }, "stored password check got no answer; trying again later");
+      return "unanswered";
+    }
+    gate.finish("refused");
+    answerCheck(row, "refused");
+    return "answered";
+  }
+  gate.finish("accepted");
+  const answered = answerCheck(row, "accepted");
+  if (answered) pool.adopt(answered, probe);
+  else probe.logout().catch(() => {});
+  return "answered";
+}
+
+interface SignIn {
+  slug: string;
+  providerName: string;
+  provider: ProviderConfig;
+  creds: Credentials;
+  /** `credentialTag` of `creds`. */
+  tag: string;
+}
+
+type SignInOutcome = { ok: true; account: AccountRow } | { ok: false; status: 503; retryAfterSec: number; error: string };
+
+/**
+ * Record what a successful sign-in proved; returns the row its session
+ * belongs to, or a 503 while a check of another password is open.
+ */
+async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
+  const existing = store.getAccount(s.slug);
+  const vault = await sealCredentials(cfg.vaultKey, sealPlace.account(s.slug), s.creds);
+  const save = (rotate: boolean): SignInOutcome => ({
+    ok: true,
+    account: store.upsertAccount({
+      slug: s.slug,
+      kind: s.providerName,
+      host: s.provider.imap.host,
+      username: s.creds.username,
+      vault,
+      rotate,
+      rotatedBy: rotate ? s.tag : null,
+    }),
+  });
+  if (!existing) return save(false);
+  // The credentials the row holds: the stored ones, or during a check the
+  // ones that opened it.
+  const held = await unsealed(existing.slug, existing.vault);
+  if (held && sameCredentials(held, s.creds)) return save(false);
+  // Stored credentials that can't be read, or that the server refused
+  // already, are replaced at once.
+  if (!held || existing.cred_refused) return save(true);
+  if (existing.cred_check_tag) {
+    // The stored password while it is being checked: the server just
+    // accepted it, which answers the check.
+    const checked = await unsealed(existing.slug, existing.cred_check_vault);
+    if (checked && sameCredentials(checked, s.creds)) answerCheck(existing, "accepted");
+    else {
+      // Another password: its session would depend on the answer, so it
+      // waits for it like the account's other sessions.
+      resumeCheck(existing);
+      const retryAfterSec = await checks.waitForAnswer(existing.id);
+      if (retryAfterSec !== null || again) return { ok: false, status: 503, retryAfterSec: retryAfterSec ?? 1, error: TRY_AGAIN };
+    }
+    return again ? { ok: false, status: 503, retryAfterSec: 1, error: TRY_AGAIN } : recordSignIn(s, true);
+  }
+  // Confirmed valid next to the stored one not long ago: no check again.
+  if (bothValid(existing.id, s.tag)) return { ok: true, account: existing };
+  const since = Date.now();
+  const opened = store.openCredentialCheck(existing.id, { vault, tag: s.tag, since });
+  if (!opened) return again ? { ok: false, status: 503, retryAfterSec: 1, error: TRY_AGAIN } : recordSignIn(s, true);
+  checks.open(opened.id, { openedAt: since });
+  // Streams of the sessions the check holds end; they can open again once it has its answer.
+  hub.closeWhere(opened.id, (session) => session.tag !== s.tag);
+  return { ok: true, account: opened };
+}
+
+function bothValid(accountId: number, tag: string): boolean {
+  const until = confirmedAlongside.get(accountId)?.get(tag);
+  return until !== undefined && until > Date.now();
+}
+
+function confirmAlongside(accountId: number, tag: string): void {
+  const tags = confirmedAlongside.get(accountId) ?? new Map<string, number>();
+  const now = Date.now();
+  for (const [t, until] of tags) if (until <= now) tags.delete(t);
+  tags.set(tag, now + CONFIRMED_ALONGSIDE_MS);
+  confirmedAlongside.set(accountId, tags);
+}
+
+function tokenHash(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * The account and token behind a Bearer token, or null when the token is
+ * forged, expired, ended, or was issued under an older credential generation.
+ */
+function bearerSession(token: string): { account: AccountRow; token: SessionToken } | null {
+  const sess = verifySession(cfg.sessionHmacKey, token);
+  if (!sess) return null;
+  const account = store.getAccount(sess.accountSlug);
+  if (!account) return null;
+  if (!generationValid(sessionGeneration(sess), sess.cf, account.cred_gen, account.cred_rotated_by)) return null;
+  if (store.isSessionEnded(tokenHash(token))) return null;
+  return { account, token: sess };
+}
 
 app.get("/.well-known/jmap", async (_req, reply) => {
   reply.redirect(`${cfg.publicUrl}/jmap/session`);
 });
 
-function send401(reply: import("fastify").FastifyReply) {
-  reply.header("WWW-Authenticate", 'Basic realm="legacy-proxy", Bearer');
+// A request a browser made (see fromBrowser) is offered Bearer only: web
+// clients authenticate with a header, and the browser never shows its own
+// password prompt for the proxy.
+function send401(req: { headers: Record<string, string | string[] | undefined> }, reply: import("fastify").FastifyReply) {
+  reply.header("WWW-Authenticate", fromBrowser(req.headers) ? 'Bearer realm="legacy-proxy"' : 'Basic realm="legacy-proxy", Bearer');
   return reply.code(401).send({ error: "unauthorized" });
 }
 
 app.get("/jmap/session", async (req, reply) => {
-  const account = await authn(req);
-  if (!account) return send401(reply);
+  const account = await requireAccount(req, reply);
+  if (!account) return reply;
   let provider;
   try {
     provider = resolveProvider(cfg, account.kind);
@@ -202,15 +722,16 @@ app.get("/jmap/session", async (req, reply) => {
   return buildSession(cfg, account, provider);
 });
 
+// `/jmap` requests being answered, per account.
+const jmapRequestsInFlight = new Map<number, number>();
+
 app.post("/jmap", async (req, reply) => {
-  const account = await authn(req);
-  if (!account) return send401(reply);
-  const env = req.body as RequestEnvelope;
-  if (!env || !Array.isArray(env.methodCalls) || !Array.isArray(env.using)) {
-    return reply.code(400).send({ error: "malformed JMAP request" });
-  }
+  const account = await requireAccount(req, reply);
+  if (!account) return reply;
+  const env = req.body;
+  if (!isRequestEnvelope(env)) return reply.code(400).send(NOT_REQUEST_PROBLEM);
   for (const cap of env.using) {
-    if (typeof cap !== "string" || !KNOWN_CAPABILITIES.has(cap)) {
+    if (!KNOWN_CAPABILITIES.has(cap)) {
       return reply.code(400).send({
         type: "urn:ietf:params:jmap:error:unknownCapability",
         status: 400,
@@ -218,8 +739,27 @@ app.post("/jmap", async (req, reply) => {
       });
     }
   }
+  // RFC 8620 §3.6.1: a request over the account's maxConcurrentRequests is
+  // refused before any method runs, so the client may replay it. Same answer
+  // as Stalwart gives, which JMAP clients already back off and retry on.
+  const running = jmapRequestsInFlight.get(account.id) ?? 0;
+  if (running >= cfg.limits.maxConcurrentRequests) {
+    return reply.code(400).send({
+      type: "urn:ietf:params:jmap:error:limit",
+      status: 400,
+      limit: "maxConcurrentRequests",
+      detail: `At most ${cfg.limits.maxConcurrentRequests} requests per account at a time`,
+    });
+  }
+  jmapRequestsInFlight.set(account.id, running + 1);
   try {
-    const out = await dispatch(env, { cfg, pool, store, account, dispatcher });
+    const out = await dispatch(env, {
+      methods: makeLegacyMethods({ cfg, pool, store, account, dispatcher }),
+      maxCallsInRequest: cfg.limits.maxCallsInRequest,
+      maxObjectsInGet: cfg.limits.maxObjectsInGet,
+      maxObjectsInSet: cfg.limits.maxObjectsInSet,
+      sessionState: `s${account.id}`,
+    });
     if (process.env.JMAP_DEBUG === "1") {
       log.info(
         { calls: env.methodCalls.map((c) => c[0]), responses: out.methodResponses },
@@ -230,22 +770,23 @@ app.post("/jmap", async (req, reply) => {
   } catch (e) {
     log.error({ err: (e as Error).message }, "jmap dispatch error");
     return reply.code(500).send({ error: "internal" });
+  } finally {
+    const left = (jmapRequestsInFlight.get(account.id) ?? 1) - 1;
+    if (left > 0) jmapRequestsInFlight.set(account.id, left);
+    else jmapRequestsInFlight.delete(account.id);
   }
 });
 
-// Blob cache bounds. Parts above the per-blob cap stream straight through
-// without being cached -- they are the ones streaming exists for, and holding
-// one in memory to write it to SQLite would undo that. The total cap keeps the
-// database file bounded; the TTL keeps a deleted message's parts from lingering.
-const BLOB_CACHE_MAX_BYTES = 2 * 1024 * 1024;
-const BLOB_CACHE_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
-const BLOB_CACHE_TTL_MS = 7 * 24 * 60 * 60_000;
+// Parts above this cap stream straight through without being cached -- they
+// are the ones streaming exists for, and holding one in memory to write it to
+// SQLite would undo that. Total cap and TTL are the BLOB_CACHE_* settings.
+const DOWNLOAD_CACHE_MAX_PART_BYTES = 2 * 1024 * 1024;
 
 app.get<{ Params: { accountId: string; blobId: string; type: string; name: string } }>(
   "/jmap/download/:accountId/:blobId/:type/:name",
   async (req, reply) => {
-    const account = await authn(req);
-    if (!account) return send401(reply);
+    const account = await requireAccount(req, reply);
+    if (!account) return reply;
     if (req.params.accountId !== String(account.id)) return reply.code(404).send({ error: "not found" });
 
     const { decodeBlobId, decodeEmailId } = await import("./mapping/ids.js");
@@ -253,8 +794,10 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     // RFC 8620 §6.2: clients pass a desired Content-Type via the {type} URL
     // template variable. Honor it (after a sanity check) so the test suite's
     // download-respects-type-param case passes — we don't trust user input
-    // implicitly, just allow the small standard set used by JMAP clients.
-    const requestedType = decodeURIComponent(req.params.type ?? "");
+    // implicitly, just allow the small standard set used by JMAP clients. The
+    // router has already decoded the segment; decoding it again would turn a
+    // literal `%` into an error.
+    const requestedType = req.params.type ?? "";
     const allowedType = /^[\w.+-]+\/[\w.+-]+$/.test(requestedType) ? requestedType : null;
 
     // Uploaded blobs are served straight from SQLite. Email-backed blobs need
@@ -264,6 +807,7 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
       if (!upload) return reply.code(404).send({ error: "upload not found" });
       reply.header("Content-Type", allowedType ?? upload.ctype);
       reply.header("Content-Disposition", `attachment; filename="${encodeURIComponent(req.params.name)}"`);
+      reply.header("X-Content-Type-Options", "nosniff");
       return reply.send(upload.body);
     }
 
@@ -296,6 +840,7 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     if (cachedBlob) {
       reply.header("Content-Type", allowedType ?? cachedBlob.ctype ?? "application/octet-stream");
       reply.header("Content-Disposition", `attachment; filename="${encodeURIComponent(req.params.name)}"`);
+      reply.header("X-Content-Type-Options", "nosniff");
       return reply.send(cachedBlob.body);
     }
 
@@ -328,8 +873,15 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
         parsed.partId ?? undefined,
         { uid: true },
       );
-      if (!dl) {
+      // imapflow answers `{}` rather than null when the FETCH came back
+      // without the message or part (expunged, or the server could not
+      // produce it), so check for the stream itself.
+      if (!dl?.content) {
         release();
+        log.warn(
+          { mailbox: mbox.name, uid: emailParts.uid, partId: parsed.partId ?? null },
+          "download: IMAP server returned no content",
+        );
         return reply.code(404).send({ error: "blob not found" });
       }
 
@@ -354,7 +906,7 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
         transform(chunk: Buffer, _enc, cb) {
           if (collected) {
             collectedBytes += chunk.length;
-            if (collectedBytes > BLOB_CACHE_MAX_BYTES) collected = null;
+            if (collectedBytes > DOWNLOAD_CACHE_MAX_PART_BYTES) collected = null;
             else collected.push(chunk);
           }
           cb(null, chunk);
@@ -379,9 +931,9 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
             accountId: account.id,
             ctype: contentType,
             body: Buffer.concat(collected),
-            ttlMs: BLOB_CACHE_TTL_MS,
+            ttlMs: blobCacheLimits().ttlMs,
           });
-          store.pruneBlobCache(BLOB_CACHE_MAX_TOTAL_BYTES);
+          store.pruneBlobCache(blobCacheLimits().maxTotalBytes);
         } catch (cacheErr) {
           // Caching is best-effort; a failure here must not fail the download.
           log.warn({ err: (cacheErr as Error).message }, "blob cache write failed");
@@ -390,10 +942,14 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
 
       reply.header("Content-Type", allowedType ?? contentType);
       reply.header("Content-Disposition", `attachment; filename="${encodeURIComponent(req.params.name)}"`);
+      reply.header("X-Content-Type-Options", "nosniff");
       return reply.send(tee);
     } catch (e) {
       release();
-      log.error({ err: (e as Error).message }, "download error");
+      log.error(
+        { mailbox: mbox.name, uid: emailParts.uid, partId: parsed.partId ?? null, ...imapErrorDetails(e) },
+        "download error",
+      );
       return reply.code(502).send({ error: "download failed" });
     }
   },
@@ -417,8 +973,8 @@ app.post<{ Params: { accountId: string } }>(
   "/jmap/upload/:accountId",
   { bodyLimit: cfg.limits.maxSizeUpload },
   async (req, reply) => {
-    const account = await authn(req);
-    if (!account) return send401(reply);
+    const account = await requireAccount(req, reply);
+    if (!account) return reply;
     if (req.params.accountId !== String(account.id)) {
       return reply.code(404).send({ error: "not found" });
     }
@@ -435,10 +991,19 @@ app.post<{ Params: { accountId: string } }>(
     if (body.length > cfg.limits.maxSizeUpload) {
       return reply.code(413).send({ type: "tooLarge" });
     }
+    // Opportunistic GC: cheap when the upload table is small, no-op when empty.
+    // Runs first so expired uploads do not count against the account's budget.
+    store.pruneUploads(UPLOAD_RETENTION_MS);
+    if (store.uploadBytes(account.id) + body.length > cfg.limits.maxUploadStoragePerAccount) {
+      return reply.code(413).send({
+        type: "urn:ietf:params:jmap:error:limit",
+        status: 413,
+        limit: "maxUploadStoragePerAccount",
+        detail: `Pending uploads are limited to ${cfg.limits.maxUploadStoragePerAccount} bytes per account; they expire 24 hours after upload.`,
+      });
+    }
     const blobId = "U" + crypto.randomUUID().replace(/-/g, "");
     store.putUpload({ id: blobId, accountId: account.id, ctype, body });
-    // Opportunistic GC: cheap when the upload table is small, no-op when empty.
-    store.pruneUploads(UPLOAD_RETENTION_MS);
     return {
       accountId: String(account.id),
       blobId,
@@ -451,8 +1016,9 @@ app.post<{ Params: { accountId: string } }>(
 app.get<{ Querystring: { types?: string; closeafter?: string; ping?: string } }>(
   "/jmap/eventsource",
   async (req, reply) => {
-    const account = await authn(req);
-    if (!account) return send401(reply);
+    const caller = await requireSession(req, reply);
+    if (!caller) return reply;
+    const { account, session } = caller;
     const origin = (req.headers["origin"] as string | undefined) ?? null;
     // Per RFC 8620 §7.3, `types=*` means all; an explicit comma-separated list
     // is a server-side filter. `closeafter=state` ends the stream after one
@@ -466,85 +1032,203 @@ app.get<{ Querystring: { types?: string; closeafter?: string; ping?: string } }>
     const closeAfter = req.query.closeafter === "state";
     const pingRaw = Number(req.query.ping ?? 30);
     const pingSec = Number.isFinite(pingRaw) ? Math.max(15, Math.min(pingRaw, 300)) : 30;
-    hub.add(account, reply, origin, { types, closeAfter, pingSec });
+    // The stream ends with its session: on sign-out, when the password behind
+    // it is replaced, and while a check holds the session.
+    // Fork: the cookie-session webmail reads the stream with credentials:
+    // 'include', which the browser only allows with Allow-Credentials. Other
+    // origins get none, as upstream intends.
+    if (isCookieOriginAllowed(req.headers)) reply.raw.setHeader("Access-Control-Allow-Credentials", "true");
+    hub.add(account, reply, origin, { types, closeAfter, pingSec, session });
   },
 );
 
-// Cache of validated Basic-auth credentials → account. Keyed by sha256 of the
-// raw header so we never log or persist plaintext. TTL keeps memory bounded.
-const basicAuthCache = new Map<string, { accountId: number; expires: number }>();
-const BASIC_TTL_MS = 5 * 60_000;
+// Validated Basic logins, by the credential tag of the decoded user name and
+// password (see auth/basicCache.ts): five minutes valid, then kept a day as a
+// sign that a client re-validating them signed in before. Bounded in size.
+const basicCache = new BasicLoginCache();
+// Basic logins in progress. A re-validation (credentials with a lapsed entry)
+// is shared by every request with the same credentials, from any address: the
+// hold on each address is checked before joining. A first login is shared
+// only by requests from the same address.
+const basicLogins = new Map<string, Promise<AuthOutcome>>();
+// Re-validations running per account. A few at once cover the devices of one
+// account; more are answered 503 with Retry-After, so one account can't fill
+// the login slots kept for re-validations.
+const revalidations = new Map<number, number>();
+const MAX_REVALIDATIONS_PER_ACCOUNT = 3;
 
-async function authn(req: {
-  headers: Record<string, string | string[] | undefined>;
-}): Promise<import("./state/store.js").AccountRow | null> {
-  const h = req.headers["authorization"];
+type AccountRow = import("./state/store.js").AccountRow;
+type AuthOutcome =
+  | { ok: true; account: AccountRow; session: StreamSession }
+  | { ok: false; status: 401 }
+  | { ok: false; status: 429 | 503; retryAfterSec: number; error?: string };
+const UNAUTHORIZED: AuthOutcome = { ok: false, status: 401 };
 
-  if (typeof h === "string" && h.startsWith("Bearer ")) {
-    const token = h.slice("Bearer ".length).trim();
-    const sess = verifySession(cfg.sessionHmacKey, token);
-    if (!sess) return null;
-    return store.getAccount(sess.accountSlug) ?? null;
-  }
-
-  if (typeof h === "string" && h.startsWith("Basic ")) {
-    const cacheKey = crypto.createHash("sha256").update(h).digest("hex");
-    const cached = basicAuthCache.get(cacheKey);
-    if (cached && cached.expires > Date.now()) {
-      return store.getAccountById(cached.accountId) ?? null;
-    }
-    const decoded = Buffer.from(h.slice("Basic ".length).trim(), "base64").toString("utf8");
-    const colon = decoded.indexOf(":");
-    if (colon < 1) return null;
-    const username = decoded.slice(0, colon);
-    const password = decoded.slice(colon + 1);
-
-    const providerName = resolveProviderName(cfg, { username });
-    const provider = resolveProvider(cfg, providerName);
-    const creds: Credentials = { mech: "PLAIN", username, password };
-
-    let probe;
-    try {
-      probe = await openImap({ provider, creds });
-    } catch (e) {
-      log.warn({ err: (e as Error).message, provider: providerName, username }, "basic-auth IMAP probe failed");
-      return null;
-    }
-    const vault = await sealCredentials(cfg.vaultKey, creds);
-    const account = store.upsertAccount({
-      slug: `${providerName}:${username}`,
-      kind: providerName,
-      host: provider.imap.host,
-      username,
-      vault,
-    });
-    // Keep the validated connection: the JMAP request this auth is for will
-    // need one immediately.
-    pool.adopt(account, probe);
-    basicAuthCache.set(cacheKey, { accountId: account.id, expires: Date.now() + BASIC_TTL_MS });
-    return account;
-  }
-
-  // Cookie auth is deliberately restricted to explicitly configured browser
-  // origins. The token is HttpOnly, so the webmail can restore a session
-  // without receiving either the upstream password or a bearer token.
-  if (isCookieOriginAllowed(req.headers)) {
-    const rawSlot = req.headers["x-jmap-cookie-slot"];
-    const parsedSlot = typeof rawSlot === "string" ? Number(rawSlot) : 0;
-    const slot = cookieSessionSlot(parsedSlot);
-    const token = readCookie(req.headers, cookieSessionName(slot));
-    if (token) {
-      const sess = verifySession(cfg.sessionHmacKey, token);
-      if (sess) return store.getAccount(sess.accountSlug) ?? null;
-    }
-  }
-
+/** The caller's account and session, or null after answering 401, 429 or 503. */
+async function requireSession(
+  req: { headers: Record<string, string | string[] | undefined>; ip: string },
+  reply: import("fastify").FastifyReply,
+): Promise<{ account: AccountRow; session: StreamSession } | null> {
+  const outcome = await authn(req);
+  if (outcome.ok) return outcome;
+  if (outcome.status === 401) send401(req, reply);
+  else sendLimited(reply, outcome);
   return null;
 }
 
+/** The caller's account, or null after answering 401, 429 or 503. */
+async function requireAccount(
+  req: { headers: Record<string, string | string[] | undefined>; ip: string },
+  reply: import("fastify").FastifyReply,
+): Promise<AccountRow | null> {
+  return (await requireSession(req, reply))?.account ?? null;
+}
+
+async function authn(req: {
+  headers: Record<string, string | string[] | undefined>;
+  ip: string;
+}): Promise<AuthOutcome> {
+  const raw = req.headers["authorization"];
+  // Fork: with no Authorization header, a cookie-session origin's HttpOnly
+  // cookie carries the same signed token a Bearer header would.
+  let h: string;
+  if (typeof raw === "string") h = raw;
+  else {
+    const cookieToken = cookieSessionToken(req.headers);
+    if (!cookieToken) return UNAUTHORIZED;
+    h = `Bearer ${cookieToken}`;
+  }
+
+  if (h.startsWith("Bearer ")) {
+    const token = h.slice("Bearer ".length).trim();
+    const first = bearerSession(token);
+    if (!first) return UNAUTHORIZED;
+    const held = await holdForCheck(first.account, first.token.cf);
+    if (held) return held;
+    const session = bearerSession(token);
+    if (!session) return UNAUTHORIZED;
+    return {
+      ok: true,
+      account: session.account,
+      session: { gen: sessionGeneration(session.token), tag: session.token.cf, tokenHash: tokenHash(token) },
+    };
+  }
+
+  if (h.startsWith("Basic ")) {
+    const decoded = Buffer.from(h.slice("Basic ".length).trim(), "base64").toString("utf8");
+    const colon = decoded.indexOf(":");
+    if (colon < 1) return UNAUTHORIZED;
+    const username = decoded.slice(0, colon);
+    const password = decoded.slice(colon + 1);
+    if (username.length > MAX_USERNAME_LENGTH || password.length > MAX_SECRET_LENGTH) return UNAUTHORIZED;
+    // The hold on this address and user name comes first: a held pair gets
+    // 429 whatever it sends, a header validated earlier or one whose login
+    // is still running included.
+    const held = logins.check(req.ip, username);
+    if (held && !held.ok) return held;
+
+    // The same credentials give the same key however the header spells them.
+    const tag = credentialTag(cfg.vaultKey, { mech: "PLAIN", username, password });
+    const cached = basicCache.valid(tag);
+    if (cached) {
+      const before = store.getAccountById(cached.accountId);
+      const held = before ? await holdForCheck(before, cached.tag) : null;
+      if (held) return held;
+      const account = store.getAccountById(cached.accountId);
+      // A login validated under an older credential generation is asked again.
+      if (account && generationValid(cached.gen, cached.tag, account.cred_gen, account.cred_rotated_by)) {
+        return { ok: true, account, session: { gen: cached.gen, tag: cached.tag } };
+      }
+      basicCache.delete(tag);
+    }
+    // An entry left over from a validation that lapsed: this login re-validates
+    // a signed-in client and takes a slot of the queue for those.
+    const known = basicCache.lapsed(tag);
+    const runningKey = known ? tag : `${tag}\n${req.ip}`;
+    let running = basicLogins.get(runningKey);
+    if (!running) {
+      if (known) {
+        const inFlight = revalidations.get(known.accountId) ?? 0;
+        if (inFlight >= MAX_REVALIDATIONS_PER_ACCOUNT) {
+          return { ok: false, status: 503, retryAfterSec: 1, error: "too many logins in progress" };
+        }
+        revalidations.set(known.accountId, inFlight + 1);
+      }
+      running = basicLogin(username, password, tag, req.ip, !!known, req.headers).finally(() => {
+        basicLogins.delete(runningKey);
+        if (!known) return;
+        const left = (revalidations.get(known.accountId) ?? 1) - 1;
+        if (left > 0) revalidations.set(known.accountId, left);
+        else revalidations.delete(known.accountId);
+      });
+      basicLogins.set(runningKey, running);
+    }
+    return running;
+  }
+
+  return UNAUTHORIZED;
+}
+
+/** A Basic login at the mail server; `tag` is the credentials' tag, which is also their cache key. */
+async function basicLogin(
+  username: string,
+  password: string,
+  tag: string,
+  ip: string,
+  known: boolean,
+  headers: Record<string, string | string[] | undefined>,
+): Promise<AuthOutcome> {
+  if (bridgeSecretOffered(password)) return UNAUTHORIZED;
+
+  const creds: Credentials = { mech: "PLAIN", username, password };
+
+  const gate = await logins.begin(ip, username, { known });
+  if (!gate.ok) return gate;
+  if (grantMissing(headers, username)) {
+    gate.finish("refused");
+    return UNAUTHORIZED;
+  }
+  const found = await loginProvider(username);
+  if (!found) {
+    gate.finish("refused");
+    return UNAUTHORIZED;
+  }
+  const { name: providerName, provider } = found;
+  let probe;
+  try {
+    probe = await openImap({ provider, creds });
+  } catch (e) {
+    const refused = isCredentialRefusal(e);
+    gate.finish(refused ? "refused" : "error");
+    // Credentials the server refused are no longer ones the proxy knows.
+    if (refused) basicCache.delete(tag);
+    log.warn({ err: (e as Error).message, provider: providerName, username }, "basic-auth IMAP probe failed");
+    return UNAUTHORIZED;
+  }
+  gate.finish("accepted");
+  keepDiscovered(found);
+  const slug = `${providerName}:${username}`;
+  const signedIn = await recordSignIn({ slug, providerName, provider, creds, tag });
+  if (!signedIn.ok) {
+    probe.logout().catch(() => {});
+    return signedIn;
+  }
+  const account = signedIn.account;
+  // Keep the validated connection: the JMAP request this auth is for will
+  // need one immediately.
+  pool.adopt(account, probe);
+  basicCache.set(tag, { accountId: account.id, gen: account.cred_gen, tag });
+  return { ok: true, account, session: { gen: account.cred_gen, tag } };
+}
+
+// Checks of stored passwords that were still open when the proxy stopped go on
+// where they left off.
+for (const row of store.accountsWithOpenCheck()) resumeCheck(row);
+app.addHook("onClose", async () => checks.closeAll());
+
 const port = cfg.port;
 app
-  .listen({ port, host: "0.0.0.0" })
+  .listen({ port, host: process.env.LISTEN_HOST ?? "0.0.0.0" })
   .then(() => log.info({ port, publicUrl: cfg.publicUrl }, "legacy-proxy listening"))
   .catch((e) => {
     log.fatal({ err: e }, "failed to listen");
@@ -555,6 +1239,7 @@ const shutdown = async () => {
   log.info("shutting down");
   try {
     await app.close();
+    calendarWatcher.stop();
     await idleManager.closeAll();
     // Best-effort flush so the burst of changes a user just made still reaches
     // any connected SSE / push relay before we exit.
@@ -573,5 +1258,29 @@ process.on("uncaughtException", (err) => {
 process.on("unhandledRejection", (reason) => {
   log.error({ reason: String(reason) }, "unhandledRejection - continuing");
 });
+
+/**
+ * The configuration, or exit 1 when a setting can't be used. The message says
+ * which setting and what to write instead; a stack trace would only bury it.
+ */
+function loadConfigOrExit(): AppConfig {
+  try {
+    return loadConfig();
+  } catch (e) {
+    fs.writeSync(2, `legacy-proxy: ${(e as Error).message}\n`);
+    process.exit(1);
+  }
+}
+
+/** Opens a database; a VAULT_KEY that doesn't open it stops the start with its message, nothing changed. */
+function openOrExit<T>(open: () => T): T {
+  try {
+    return open();
+  } catch (e) {
+    if ((e as Error).name !== "VaultKeyMismatch") throw e;
+    fs.writeSync(2, `legacy-proxy: ${(e as Error).message}\n`);
+    process.exit(1);
+  }
+}
 
 export { app };

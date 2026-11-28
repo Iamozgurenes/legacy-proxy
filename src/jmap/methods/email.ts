@@ -1,20 +1,24 @@
 import type { ImapFlow } from "imapflow";
 import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
-import { decodeBlobId, decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId } from "../../mapping/ids.js";
+import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId } from "../../mapping/ids.js";
 import { encodeEmailState } from "../../state/states.js";
-import { fetchEmailsBatch, type JmapEmail } from "../../imap/fetcher.js";
+import { dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
 import { withMailbox } from "../../imap/client.js";
 import { fetchByUid } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
-import { listMailboxes, refreshMailboxCounts } from "./mailbox.js";
+import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
-import { headersToEmailHeaders, projectHeaderProp } from "../../imap/headers.js";
+import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
-import { buildRfc822, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
+import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
+import { unescapePointerToken } from "../refs.js";
+import { buildRfc822, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
+import { readBlob } from "../blobs.js";
+import { MAX_SIZE_ATTACHMENTS_PER_EMAIL } from "../capabilities.js";
 import {
   changesFromLog,
   changesOrCannotCalculate,
@@ -94,6 +98,8 @@ const FETCH_SORT_PROPS = new Set(["size", "from", "to", "subject", "sentAt", "ha
 interface SearchCacheEntry {
   uids: number[];
   modseq: number;
+  /** The account's Email state when cached: IDLE moves it on new mail. */
+  emailState: number;
   expiresAt: number;
 }
 const searchCache = new Map<string, SearchCacheEntry>();
@@ -133,6 +139,118 @@ function pruneSearchCache(): void {
     if (i++ >= drop) break;
     searchCache.delete(k);
   }
+}
+
+// Whether `path` is already selected on the connection, so taking its lock
+// sends no SELECT and the connection keeps the view it had.
+function isOpen(client: ImapFlow, path: string): boolean {
+  return typeof client.mailbox === "object" && client.mailbox !== null && client.mailbox.path === path;
+}
+
+// The open folder's HIGHESTMODSEQ as imapflow last heard it, 0 without CONDSTORE.
+function openModseq(client: ImapFlow): number {
+  const status = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+  return Number((status as { highestModseq?: bigint } | null)?.highestModseq ?? 0n);
+}
+
+// UID SEARCH through the search cache. A pooled connection that already had
+// the folder selected learns about new mail, and the new HIGHESTMODSEQ, only
+// with its next command, so the modseq guard alone kept serving the old list.
+// A hit therefore also needs the Email state unchanged (IDLE bumps it when
+// mail arrives), and a miss on such a connection NOOPs before searching.
+async function cachedSearch(
+  client: ImapFlow,
+  store: Store,
+  accountId: number,
+  cacheKey: string,
+  imapFilter: ReturnType<typeof compileFilter>,
+  wasOpen: boolean,
+  onSearched?: (uids: number[]) => void,
+): Promise<number[]> {
+  const emailState = store.getState(accountId, "email");
+  const cached = searchCache.get(cacheKey);
+  if (cached && cached.modseq === openModseq(client) && cached.emailState === emailState && cached.expiresAt > Date.now()) {
+    return cached.uids;
+  }
+  if (wasOpen) await client.noop();
+  const searchResult = await client.search(imapFilter, { uid: true });
+  const uids = Array.isArray(searchResult) ? (searchResult as number[]) : [];
+  onSearched?.(uids);
+  searchCache.set(cacheKey, {
+    uids,
+    modseq: openModseq(client),
+    emailState,
+    expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
+  });
+  pruneSearchCache();
+  return uids;
+}
+
+// Search results of the account-wide Email/query, per folder, kept for as
+// long as the folder's HIGHESTMODSEQ in the last LIST-STATUS hasn't moved.
+// Unlike searchCache this needs no SELECT to tell a hit, and a change in one
+// folder leaves the others' entries alone: a client that counts a keyword
+// across the account after every change (label counters) then searches only
+// the folders that changed. Servers without CONDSTORE report no modseq and
+// never get an entry. The message count and UIDNEXT must match as well: only
+// a QRESYNC server has to move HIGHESTMODSEQ on an expunge (RFC 7162 §3.2),
+// so on a CONDSTORE-only server a message moved out of the folder would
+// otherwise stay in the result.
+interface FolderSearchEntry {
+  uids: number[];
+  modseq: number;
+  messages: number;
+  uidNext: number;
+  at: number;
+}
+const folderSearchCache = new Map<string, FolderSearchEntry>();
+const FOLDER_SEARCH_CACHE_MAX = 2048;
+// A query with no condition but inMailboxOtherThan returns every UID of every
+// folder, so the entry count alone doesn't bound the memory: the UIDs of all
+// entries together are kept under this many (about 8 MB).
+export const FOLDER_SEARCH_CACHE_MAX_UIDS = 1_000_000;
+const FOLDER_SEARCH_CACHE_TTL_MS = 10 * 60_000;
+let folderSearchCacheUids = 0;
+
+function dropFolderSearch(key: string): void {
+  const e = folderSearchCache.get(key);
+  if (!e) return;
+  folderSearchCacheUids -= e.uids.length;
+  folderSearchCache.delete(key);
+}
+
+/** Exported for tests. */
+export function folderSearchHit(key: string, live: LiveMailboxStatus): number[] | null {
+  if (!live.highestModseq) return null;
+  const e = folderSearchCache.get(key);
+  if (
+    !e ||
+    e.modseq !== live.highestModseq ||
+    e.messages !== live.messages ||
+    e.uidNext !== live.uidNext ||
+    Date.now() - e.at > FOLDER_SEARCH_CACHE_TTL_MS
+  ) {
+    return null;
+  }
+  return e.uids;
+}
+
+/** Exported for tests. */
+export function rememberFolderSearch(key: string, live: LiveMailboxStatus, uids: number[]): void {
+  dropFolderSearch(key);
+  if (!live.highestModseq || uids.length > FOLDER_SEARCH_CACHE_MAX_UIDS) return;
+  folderSearchCache.set(key, { uids, modseq: live.highestModseq, messages: live.messages, uidNext: live.uidNext, at: Date.now() });
+  folderSearchCacheUids += uids.length;
+  // Map preserves insertion order and a stored key is re-inserted: drop the oldest first.
+  while (folderSearchCache.size > FOLDER_SEARCH_CACHE_MAX || folderSearchCacheUids > FOLDER_SEARCH_CACHE_MAX_UIDS) {
+    dropFolderSearch(folderSearchCache.keys().next().value!);
+  }
+}
+
+/** Forget every folder search result (tests start each from scratch). */
+export function resetFolderSearchCache(): void {
+  folderSearchCache.clear();
+  folderSearchCacheUids = 0;
 }
 
 // Drop every cache entry for an account. Called after we mutate emails
@@ -204,6 +322,40 @@ function findInMailboxOtherThan(filter: Filter): string[] | null {
   return filter.inMailboxOtherThan ?? null;
 }
 
+// An OR of bare inMailbox conditions, at the top or in an AND tree: "in any of
+// these folders", as cross-account views (all unread, all starred) send it.
+// IMAP SEARCH has no folder criterion, so the folders choose which ones the
+// account-wide path searches and the OR leaves the IMAP filter.
+function isInMailboxAny(filter: Filter): filter is { operator: "OR"; conditions: Array<{ inMailbox: string }> } {
+  return (
+    "operator" in filter &&
+    filter.operator === "OR" &&
+    filter.conditions.length > 0 &&
+    filter.conditions.every(
+      (c) => !("operator" in c) && Object.keys(c).length === 1 && typeof c.inMailbox === "string",
+    )
+  );
+}
+
+function findInMailboxAny(filter: Filter): string[] | null {
+  if (isInMailboxAny(filter)) return filter.conditions.map((c) => c.inMailbox);
+  if ("operator" in filter && filter.operator === "AND") {
+    for (const c of filter.conditions) {
+      const m = findInMailboxAny(c);
+      if (m) return m;
+    }
+  }
+  return null;
+}
+
+function withoutInMailboxAny(filter: Filter): Filter {
+  if (isInMailboxAny(filter)) return {};
+  if ("operator" in filter && filter.operator === "AND") {
+    return { operator: "AND", conditions: filter.conditions.map(withoutInMailboxAny) };
+  }
+  return filter;
+}
+
 export async function emailQuery(
   args: EmailQueryArgs,
   ctx: MailCtx,
@@ -220,7 +372,7 @@ export async function emailQuery(
 
   let imapFilter;
   try {
-    imapFilter = compileFilter(filter, {
+    imapFilter = compileFilter(withoutInMailboxAny(filter), {
       dialect: ctx.account.kind === "gmail" ? "gmail" : "generic",
     });
   } catch (e) {
@@ -238,14 +390,41 @@ export async function emailQuery(
   const lim = Math.min(args.limit ?? 50, 500);
 
   const inMailbox = findInMailbox(filter);
+  // Every Gmail message is in All Mail except those in Trash and Spam, so an
+  // account-wide search only needs those three folders, minus any the filter
+  // excludes.
+  let searchScope: Set<number> | null = null;
+  const searchPlan =
+    !inMailbox && ctx.account.kind === "gmail" ? isGmailAccountWideContentSearch(filter) : null;
+  if (searchPlan) {
+    const excludedAreTrashOrJunk = searchPlan.excludedIds.every((id) => {
+      try {
+        const mailboxIdx = decodeMailboxId(id).mailboxIdx;
+        const excluded = ctx.store
+          .prep(`SELECT role FROM mailbox WHERE id = ? AND account_id = ?`)
+          .get(mailboxIdx, ctx.account.id) as { role: string | null } | undefined;
+        return excluded?.role === "trash" || excluded?.role === "junk";
+      } catch {
+        return false;
+      }
+    });
+    if (excludedAreTrashOrJunk) {
+      const scoped = ctx.store
+        .prep(`SELECT id, role FROM mailbox WHERE account_id = ? AND role IN ('all', 'trash', 'junk')`)
+        .all(ctx.account.id) as { id: number; role: string }[];
+      if (scoped.some((m) => m.role === "all")) searchScope = new Set(scoped.map((m) => m.id));
+    }
+  }
   const full = inMailbox
     ? await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
-    : await emailQueryAccountWideFull(ctx, filter, imapFilter, sort, ascending, needsFetch);
+    : await emailQueryAccountWideFull(ctx, filter, imapFilter, sort, ascending, needsFetch, searchScope);
 
   let orderedIds = full.ids;
 
   const wantsHasAttachment = findHasAttachment(filter);
-  if (wantsHasAttachment !== null) {
+  // Gmail text search already compiles hasAttachment into X-GM-RAW. Fetching
+  // BODYSTRUCTURE for every hit walks All Mail a second time.
+  if (wantsHasAttachment !== null && ctx.account.kind !== "gmail") {
     orderedIds = await postFilterByHasAttachment(ctx, orderedIds, wantsHasAttachment);
   }
 
@@ -289,15 +468,85 @@ export async function emailQuery(
     orderedIds = dedup;
   }
 
-  const start = resolveQueryStart(orderedIds, args);
+  // A client anchors on the copy it was shown, which may not be the All Mail id.
+  const anchor =
+    searchScope && args.anchor !== undefined && !orderedIds.includes(args.anchor)
+      ? orderedIds.find((id) => preferVisibleCopy(ctx, id) === args.anchor) ?? args.anchor
+      : args.anchor;
+  const start = resolveQueryStart(orderedIds, { ...args, anchor });
+  const page = orderedIds.slice(start, start + lim);
   return {
     accountId: args.accountId,
     queryState: full.queryState,
     canCalculateChanges: false,
     position: start,
     total: orderedIds.length,
-    ids: orderedIds.slice(start, start + lim),
+    ids: searchScope ? page.map((id) => preferVisibleCopy(ctx, id)) : page,
   };
+}
+
+function messageIdOf(headersRaw: Buffer | string | null | undefined): string | null {
+  if (headersRaw == null) return null;
+  const ids = asMessageIds(parseHeaderBlock(headersRaw), "Message-ID");
+  return ids && ids.length > 0 ? ids[0]!.toLowerCase() : null;
+}
+
+function copyScore(role: string | null): number {
+  if (role === "all" || role === "important") return 100;
+  if (role === "inbox") return 0;
+  if (role === "sent" || role === "drafts") return 1;
+  return 10;
+}
+
+/** Point an All Mail hit at the same message in a smaller folder, when we know it. */
+function preferVisibleCopy(ctx: MailCtx, emailId: string): string {
+  let parts: { accountIdx: number; mailboxIdx: number; uidvalidity: number; uid: number };
+  try {
+    parts = decodeEmailId(emailId);
+  } catch {
+    return emailId;
+  }
+  const row = ctx.store
+    .prep(
+      `SELECT e.thread_id, e.uidvalidity, e.headers_raw FROM email_cache e
+       INNER JOIN mailbox m ON m.id = e.mailbox_id AND m.account_id = e.account_id
+       WHERE e.account_id = ? AND e.mailbox_id = ? AND e.uid = ? AND e.uidvalidity = ? AND m.role = 'all'`,
+    )
+    .get(ctx.account.id, parts.mailboxIdx, parts.uid, parts.uidvalidity) as
+    | { thread_id: string | null; uidvalidity: number; headers_raw: Buffer | null }
+    | undefined;
+  const messageId = row ? messageIdOf(row.headers_raw) : null;
+  if (!row?.thread_id || !messageId) return emailId;
+  const mates = ctx.store
+    .prep(
+      `SELECT e.mailbox_id, e.uidvalidity, e.uid, e.headers_raw, m.role, m.total
+       FROM email_cache e
+       INNER JOIN mailbox m ON m.id = e.mailbox_id AND m.account_id = e.account_id
+       WHERE e.account_id = ? AND e.thread_id = ?`,
+    )
+    .all(ctx.account.id, row.thread_id) as {
+      mailbox_id: number;
+      uidvalidity: number;
+      uid: number;
+      headers_raw: Buffer | null;
+      role: string | null;
+      total: number;
+    }[];
+  const same = mates.filter((mate) => messageIdOf(mate.headers_raw) === messageId);
+  if (same.length === 0) return emailId;
+  let best = same[0]!;
+  for (const mate of same.slice(1)) {
+    const better =
+      copyScore(mate.role) < copyScore(best.role) ||
+      (copyScore(mate.role) === copyScore(best.role) && mate.total < best.total);
+    if (better) best = mate;
+  }
+  return encodeEmailId({
+    accountIdx: ctx.account.id,
+    mailboxIdx: best.mailbox_id,
+    uidvalidity: best.uidvalidity,
+    uid: best.uid,
+  });
 }
 
 interface SortSpec { property: string; isAscending?: boolean; keyword?: string }
@@ -364,14 +613,12 @@ async function fetchSortMetadata(
   for await (const msg of fetchByUid(client, uids, query)) {
     const uid = Number(msg.uid);
     out.set(uid, {
-      receivedAt: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
+      receivedAt: dateMs(msg.internalDate) ?? 0,
       size: typeof msg.size === "number" ? msg.size : undefined,
       from: pickFirstAddr((msg.envelope as { from?: { address?: string }[] } | undefined)?.from),
       to: pickFirstAddr((msg.envelope as { to?: { address?: string }[] } | undefined)?.to),
       subject: (msg.envelope as { subject?: string } | undefined)?.subject,
-      sentAt: (msg.envelope as { date?: Date | string } | undefined)?.date
-        ? new Date((msg.envelope as { date: Date | string }).date).getTime()
-        : 0,
+      sentAt: dateMs((msg.envelope as { date?: Date | string } | undefined)?.date) ?? 0,
       flags: msg.flags ? new Set(msg.flags) : undefined,
     });
   }
@@ -427,7 +674,7 @@ async function postFilterByHasAttachment(
     const missingUids: number[] = [];
     for (const [uid, eid] of uidByEid) {
       const cached = cachedRows.get(uid);
-      if (cached?.bodystructure != null) {
+      if (cached?.bodystructure != null && cached.bodystructure !== "null") {
         try {
           const has = bodyStructureHasAttachment(JSON.parse(cached.bodystructure));
           if (has === want) keep.add(eid);
@@ -443,7 +690,8 @@ async function postFilterByHasAttachment(
         for await (const msg of fetchByUid(ctx.client, missingUids, { uid: true, bodyStructure: true })) {
           const uid = Number(msg.uid);
           const eid = uidByEid.get(uid);
-          if (!eid) continue;
+          // A FLAGS-only FETCH pushed mid-command has no structure to judge by.
+          if (!eid || !msg.bodyStructure) continue;
           const has = bodyStructureHasAttachment(msg.bodyStructure);
           if (has === want) keep.add(eid);
           upserts.push({
@@ -451,7 +699,7 @@ async function postFilterByHasAttachment(
             mailboxId: mailboxIdx,
             uidvalidity,
             uid,
-            bodystructure: JSON.stringify(msg.bodyStructure ?? null),
+            bodystructure: JSON.stringify(msg.bodyStructure),
           });
         }
         ctx.store.upsertEmailCacheRows(upserts);
@@ -503,29 +751,15 @@ async function emailQuerySingleMailboxFull(
     .get(m.mailboxIdx, ctx.account.id) as { name: string; uidvalidity: number } | undefined;
   if (!mboxRow) throw invalidArguments("unknown mailbox");
 
+  const wasOpen = isOpen(ctx.client, mboxRow.name);
   return await withMailbox(ctx.client, mboxRow.name, async () => {
     const status = ctx.client.mailbox && typeof ctx.client.mailbox === "object" ? ctx.client.mailbox : null;
     const uidvalidity = Number(
       (status as { uidValidity?: number | bigint } | null)?.uidValidity ?? mboxRow.uidvalidity,
     );
-    const modseq = Number((status as { highestModseq?: bigint } | null)?.highestModseq ?? 0n);
 
     const cacheKey = searchCacheKey(ctx.account.id, m.mailboxIdx, uidvalidity, filter);
-    let uids: number[] | null = null;
-    const cached = searchCache.get(cacheKey);
-    if (cached && cached.modseq === modseq && cached.expiresAt > Date.now()) {
-      uids = cached.uids;
-    }
-    if (!uids) {
-      const searchResult = await ctx.client.search(imapFilter, { uid: true });
-      uids = Array.isArray(searchResult) ? (searchResult as number[]) : [];
-      searchCache.set(cacheKey, {
-        uids,
-        modseq,
-        expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
-      });
-      pruneSearchCache();
-    }
+    const uids = await cachedSearch(ctx.client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen);
     let orderedUids: number[];
     // Fast path: a pure receivedAt sort (or no sort) is UID order in a single
     // mailbox — SEARCH already returned UIDs ascending, so no FETCH at all.
@@ -589,6 +823,7 @@ async function emailQueryAccountWideFull(
   sort: SortSpec[],
   ascending: boolean,
   needsFetch: boolean,
+  scope: Set<number> | null = null,
 ): Promise<{ ids: string[]; queryState: string }> {
   const otherThan = findInMailboxOtherThan(filter);
   const excludedIdxs = new Set<number>();
@@ -601,8 +836,22 @@ async function emailQueryAccountWideFull(
       }
     }
   }
+  const anyOf = findInMailboxAny(filter);
+  let onlyIdxs: Set<number> | null = null;
+  if (anyOf) {
+    onlyIdxs = new Set();
+    for (const enc of anyOf) {
+      try {
+        onlyIdxs.add(decodeMailboxId(enc).mailboxIdx);
+      } catch {
+        throw invalidArguments(`invalid inMailbox id: ${enc}`);
+      }
+    }
+  }
 
-  const all = await listMailboxes(ctx.client, ctx.account, ctx.store);
+  // Statuses from after the last change, so their HIGHESTMODSEQ can vouch
+  // for the folder search cache.
+  const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { matchEmailState: true });
   type MboxRow = { id: number; name: string; uidvalidity: number };
   const rows = ctx.store
     .prep(`SELECT id, name, uidvalidity FROM mailbox WHERE account_id = ?`)
@@ -623,6 +872,8 @@ async function emailQueryAccountWideFull(
   for (const m of all) {
     const idx = decodeMailboxId(m.id).mailboxIdx;
     if (excludedIdxs.has(idx)) continue;
+    if (scope && !scope.has(idx)) continue;
+    if (onlyIdxs && !onlyIdxs.has(idx)) continue;
     // An empty folder can't contribute matches; skip the SELECT + SEARCH
     // round trips. The count comes from the cached LIST STATUS (<=30s stale,
     // the same window the search cache already tolerates).
@@ -632,32 +883,45 @@ async function emailQueryAccountWideFull(
     targets.push({ idx, row });
   }
 
+  // A folder whose HIGHESTMODSEQ hasn't moved since its last search, with
+  // every hit's date in the SQLite cache, is answered without a connection.
+  const fromCache = (idx: number, row: MboxRow): SortableHit[] | null => {
+    // The key carries the UIDVALIDITY the LIST reported, so a recreated
+    // folder never matches an entry of the old one.
+    if (needsFetch) return null;
+    const live = liveMailboxStatus(ctx.account.id, row.name);
+    if (!live) return null;
+    const uids = folderSearchHit(searchCacheKey(ctx.account.id, idx, live.uidValidity, filter), live);
+    if (!uids) return null;
+    const cachedRows = ctx.store.getEmailCacheRows(ctx.account.id, idx, live.uidValidity, uids);
+    const found: SortableHit[] = [];
+    for (const uid of uids) {
+      const r = cachedRows.get(uid);
+      if (!r || !(r.internaldate > 0)) return null;
+      found.push({ mailboxIdx: idx, uidvalidity: live.uidValidity, uid, receivedAt: r.internaldate });
+    }
+    return found;
+  };
+
   const scanFolder = async (idx: number, row: MboxRow, client: ImapFlow): Promise<SortableHit[]> => {
     const found: SortableHit[] = [];
+    const wasOpen = isOpen(client, row.name);
+    // Taken before the SEARCH: a change that lands meanwhile makes the entry
+    // look older than its result, so it's searched again, never served stale.
+    const liveBefore = liveMailboxStatus(ctx.account.id, row.name);
     await withMailbox(client, row.name, async () => {
       const status =
         client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
       const uidvalidity = Number(
         (status as { uidValidity?: number | bigint } | null)?.uidValidity ?? row.uidvalidity,
       );
-      const modseq = Number((status as { highestModseq?: bigint } | null)?.highestModseq ?? 0n);
 
       const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, filter);
-      let uids: number[] | null = null;
-      const cached = searchCache.get(cacheKey);
-      if (cached && cached.modseq === modseq && cached.expiresAt > Date.now()) {
-        uids = cached.uids;
-      }
-      if (!uids) {
-        const searchResult = await client.search(imapFilter, { uid: true });
-        uids = Array.isArray(searchResult) ? (searchResult as number[]) : [];
-        searchCache.set(cacheKey, {
-          uids,
-          modseq,
-          expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
-        });
-        pruneSearchCache();
-      }
+      // Only a SEARCH that just ran vouches for the modseq read before it; a
+      // searchCache hit may be older than that.
+      const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen, (found) => {
+        if (liveBefore && liveBefore.uidValidity === uidvalidity) rememberFolderSearch(cacheKey, liveBefore, found);
+      });
       if (uids.length === 0) return;
 
       // Cross-folder merge needs receivedAt for every hit. Prefer the
@@ -707,6 +971,8 @@ async function emailQueryAccountWideFull(
   };
 
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
+    const cached = fromCache(t.idx, t.row);
+    if (cached) return cached;
     try {
       // Unit-test contexts are built without a pool; fall back to the
       // request's own connection, which reproduces the old serial walk.
@@ -833,7 +1099,15 @@ export async function emailGet(
         subscribed: 0,
         last_seen: 0,
       } as never;
-      return fetchEmailsBatch(ctx.client, ctx.account, mailboxArg, uids, bodyOpts, ctx.store);
+      const got = await fetchEmailsBatch(ctx.client, ctx.account, mailboxArg, uids, bodyOpts, ctx.store);
+      const missing = uids.filter((uid) => !got.has(uid));
+      if (missing.length === 0) return got;
+      // A message appended moments ago, or through another connection, is
+      // outside this session's view until the server syncs it.
+      await ctx.client.noop();
+      const retried = await fetchEmailsBatch(ctx.client, ctx.account, mailboxArg, missing, bodyOpts, ctx.store);
+      for (const [uid, meta] of retried) got.set(uid, meta);
+      return got;
     });
     for (const e of group.entries) {
       const meta = fetched.get(e.uid);
@@ -1085,7 +1359,9 @@ function resolvePatch(patch: Record<string, unknown>): ResolvedPatch {
         (id) => (v as Record<string, unknown>)[id] === true,
       );
     } else if (k.startsWith("mailboxIds/")) {
-      const id = k.slice("mailboxIds/".length);
+      // A patch key is a JSON Pointer (RFC 8620 §5.3): a "/" inside the
+      // member name arrives as "~1", a "~" as "~0".
+      const id = unescapePointerToken(k.slice("mailboxIds/".length));
       if (v === true) out.mailboxAdd.add(id);
       else if (v === null || v === false) out.mailboxRemove.add(id);
     } else if (k === "keywords") {
@@ -1098,7 +1374,7 @@ function resolvePatch(patch: Record<string, unknown>): ResolvedPatch {
       }
       out.keywordSet = set;
     } else if (k.startsWith("keywords/")) {
-      const kw = k.slice("keywords/".length);
+      const kw = unescapePointerToken(k.slice("keywords/".length));
       if (v === true) out.keywordAdd.add(kw);
       else if (v === null || v === false) out.keywordRemove.add(kw);
     } else {
@@ -1396,91 +1672,27 @@ export async function applyEmailUpdate(
   });
 }
 
+/**
+ * Each blob buildRfc822 writes for a create, with the number of parts that
+ * carry it. Like buildRfc822, `attachments` is read only without a
+ * `bodyStructure`.
+ */
+function referencedBlobIds(create: JmapEmailCreate): Map<string, number> {
+  const out = new Map<string, number>();
+  const walk = (p: BodyStructurePart): void => {
+    if (p.blobId) out.set(p.blobId, (out.get(p.blobId) ?? 0) + 1);
+    p.subParts?.forEach(walk);
+  };
+  if (create.bodyStructure) walk(create.bodyStructure);
+  else create.attachments?.forEach(walk);
+  return out;
+}
+
 interface CreatedEmailResult {
   id: string;
   blobId: string;
   threadId: string;
   size: number;
-}
-
-// Same cache horizon the /jmap/download route uses for email-backed blobs
-// (server.ts's BLOB_CACHE_TTL_MS) — kept as a local constant to avoid a
-// circular import between server.ts and this module.
-const EMAIL_BLOB_CACHE_TTL_MS = 7 * 24 * 60 * 60_000;
-
-// Walk a bodyStructure tree collecting every blobId referenced by a leaf
-// part (attachments, inline images). Composing a message never nests a
-// blobId-bearing part under another blobId-bearing part, so a flat list is
-// enough — we don't need to track which parent each one came from.
-function collectBlobIds(part: BodyStructurePart | null | undefined, out: Set<string>): void {
-  if (!part) return;
-  if (part.blobId) out.add(part.blobId);
-  for (const child of part.subParts ?? []) collectBlobIds(child, out);
-}
-
-// Resolve a blobId that names an existing message part (forwarded
-// attachment, reused inline image) rather than a fresh /jmap/upload. Checks
-// the blob cache first, then falls back to an IMAP FETCH — mirroring the
-// /jmap/download route's non-"U" path, but buffering fully since the whole
-// attachment has to live in the outgoing MIME anyway.
-async function resolveEmailBackedBlob(
-  blobId: string,
-  ctx: MailCtx,
-): Promise<{ body: Buffer; ctype: string } | null> {
-  const cached = ctx.store.getCachedBlob(blobId, ctx.account.id);
-  if (cached) return { body: cached.body, ctype: cached.ctype ?? "application/octet-stream" };
-
-  let parsed;
-  try {
-    parsed = decodeBlobId(blobId);
-  } catch {
-    return null;
-  }
-  let emailParts;
-  try {
-    emailParts = decodeEmailId(parsed.emailId);
-  } catch {
-    return null;
-  }
-  if (emailParts.accountIdx !== ctx.account.id) return null;
-  const mbox = ctx.store
-    .prep(`SELECT name FROM mailbox WHERE id = ? AND account_id = ?`)
-    .get(emailParts.mailboxIdx, ctx.account.id) as { name: string } | undefined;
-  if (!mbox) return null;
-
-  // No pool means a test harness context without one; fall through to
-  // borrowing the request's own interactive connection instead.
-  const withClient = ctx.pool
-    ? (fn: (client: ImapFlow) => Promise<{ body: Buffer; ctype: string } | null>) =>
-        ctx.pool!.withConnection(ctx.account, "bulk", fn)
-    : (fn: (client: ImapFlow) => Promise<{ body: Buffer; ctype: string } | null>) => fn(ctx.client);
-
-  const result = await withClient((client) =>
-    withMailbox(client, mbox.name, async () => {
-      const dl = await client.download(`${emailParts.uid}`, parsed.partId ?? undefined, { uid: true });
-      if (!dl) return null;
-      const chunks: Buffer[] = [];
-      for await (const chunk of dl.content as AsyncIterable<Buffer>) chunks.push(chunk);
-      const ctype = parsed.partId ? dl.meta?.contentType ?? "application/octet-stream" : "message/rfc822";
-      return { body: Buffer.concat(chunks), ctype };
-    }),
-  );
-  if (!result) return null;
-
-  try {
-    ctx.store.putCachedBlob({
-      id: blobId,
-      accountId: ctx.account.id,
-      ctype: result.ctype,
-      body: result.body,
-      ttlMs: EMAIL_BLOB_CACHE_TTL_MS,
-    });
-  } catch (e) {
-    // Best-effort cache write; a fresh-uploaded draft must still send even
-    // if this fails.
-    log.warn({ err: (e as Error).message }, "blob cache write failed during send");
-  }
-  return result;
 }
 
 async function applyEmailCreate(
@@ -1523,29 +1735,38 @@ async function applyEmailCreate(
     }
   }
 
-  // Fresh /jmap/upload blobs live in SQLite and resolve synchronously;
-  // blobIds naming an existing message part (forwards, reused inline
-  // images) need an async IMAP round trip, so resolve those up front into a
-  // map buildRfc822's synchronous getBlob can read from. Attachments can
-  // arrive via either RFC 8621 §4.1.4 form — an explicit bodyStructure tree
-  // or the flat `attachments` convenience list — so both need walking.
-  const blobIds = new Set<string>();
-  collectBlobIds((payload as JmapEmailCreate).bodyStructure, blobIds);
-  for (const att of (payload as JmapEmailCreate).attachments ?? []) {
-    if (att?.blobId) blobIds.add(att.blobId);
-  }
-  const emailBackedBlobs = new Map<string, { body: Buffer; ctype: string }>();
-  for (const blobId of blobIds) {
-    if (blobId.startsWith("U")) continue;
-    const resolved = await resolveEmailBackedBlob(blobId, ctx);
-    if (resolved) emailBackedBlobs.set(blobId, resolved);
+  // buildRfc822 looks blobs up synchronously, so load them first. Besides
+  // uploads these can be parts of existing mail: a re-opened draft or a
+  // forward references its attachments by their part blobIds.
+  const blobs = new Map<string, { body: Buffer; ctype: string }>();
+  let total = 0;
+  for (const [blobId, parts] of referencedBlobIds(payload as JmapEmailCreate)) {
+    // No more of a mail part is fetched than still fits, plus the one byte
+    // that shows it does not.
+    const blob = await readBlob(blobId, ctx, MAX_SIZE_ATTACHMENTS_PER_EMAIL - total);
+    if (!blob) continue;
+    // A blob named by several parts is written into the message once per part.
+    total += blob.body.length * parts;
+    if (total > MAX_SIZE_ATTACHMENTS_PER_EMAIL) {
+      throw new JmapError("tooLarge", `attachments exceed ${MAX_SIZE_ATTACHMENTS_PER_EMAIL} octets`);
+    }
+    blobs.set(blobId, blob);
   }
 
-  const mime = await buildRfc822(
-    payload as JmapEmailCreate,
-    ctx.account.host || "localhost",
-    (blobId) => ctx.store.getUpload(blobId, ctx.account.id) ?? emailBackedBlobs.get(blobId) ?? null,
-  );
+  let mime: Buffer;
+  try {
+    mime = await buildRfc822(
+      payload as JmapEmailCreate,
+      ctx.account.host || "localhost",
+      (blobId) => blobs.get(blobId) ?? null,
+    );
+  } catch (e) {
+    // RFC 8621 §4.6: a part referencing an unknown blob fails the create.
+    if (e instanceof MissingBlobError) {
+      throw new JmapError("blobNotFound", e.message, { notFound: [e.blobId] });
+    }
+    throw e;
+  }
 
   const idate = typeof payload.receivedAt === "string" ? new Date(payload.receivedAt) : undefined;
   const res = await ctx.client.append(target.name, mime, flags.length ? flags : undefined, idate);
@@ -1656,7 +1877,10 @@ export async function emailParse(
       continue;
     }
     try {
-      const m = await simpleParser(upload.body);
+      // Without the text-to-HTML step (it linkifies the text, which costs far
+      // more than the size of the text). Email/parse returns `text` and
+      // `html`, not mailparser's `textAsHtml`.
+      const m = await simpleParser(upload.body, { skipTextToHtml: true });
       const collect = (
         f: { value?: { name?: string; address?: string }[] }
           | { value?: { name?: string; address?: string }[] }[]
@@ -1693,7 +1917,7 @@ export async function emailParse(
         keywords: null,
         blobId,
         size: upload.body.length,
-        receivedAt: m.date ? new Date(m.date).toISOString() : null,
+        receivedAt: isoDate(m.date),
         messageId: m.messageId ? [m.messageId.replace(/^<|>$/g, "")] : null,
         inReplyTo: m.inReplyTo ? [m.inReplyTo.replace(/^<|>$/g, "")] : null,
         references: Array.isArray(m.references)
@@ -1707,7 +1931,7 @@ export async function emailParse(
         bcc: collect(m.bcc),
         replyTo: collect(m.replyTo),
         subject: m.subject ?? null,
-        sentAt: m.date ? new Date(m.date).toISOString() : null,
+        sentAt: isoDate(m.date),
         textBody: textBody.length ? textBody : null,
         htmlBody: htmlBody.length ? htmlBody : null,
         bodyValues: Object.keys(bodyValues).length ? bodyValues : null,

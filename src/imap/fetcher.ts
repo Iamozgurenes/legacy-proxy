@@ -7,8 +7,10 @@ import { selectBodies, structureToBodyParts, type EmailBodyPart } from "../mappi
 import { flagsToKeywords } from "../mapping/flags.js";
 import { encodeBlobId, encodeEmailId, encodeMailboxId } from "../mapping/ids.js";
 import { parseHeaderBlock, asMessageIds, computeThreadIdFromHeaders, type ParsedHeader } from "./headers.js";
+import { imapErrorDetails } from "./client.js";
 import { fetchByUid } from "./uids.js";
 import type { AccountRow, MailboxRow, Store, EmailCacheUpsert } from "../state/store.js";
+import { log } from "../util/log.js";
 
 // The header fields threading and the default Email/get property set need:
 // References for threadId + `references`, In-Reply-To / Message-ID as backup.
@@ -185,6 +187,39 @@ interface ProcessedMeta {
   headers: ParsedHeader[];
 }
 
+// The instants a JMAP UTCDate (RFC 3339) can write: years 0000 to 9999.
+const MIN_DATE_MS = Date.parse("0000-01-01T00:00:00.000Z");
+const MAX_DATE_MS = Date.parse("9999-12-31T23:59:59.999Z");
+
+/**
+ * Milliseconds since the epoch of a date as imapflow, mailparser or the cache
+ * hands it over: a Date, a string (imapflow passes an ENVELOPE date it cannot
+ * parse through as the raw string) or a number. Null when it is not a date a
+ * JMAP UTCDate can carry, so the caller never calls toISOString on it.
+ */
+export function dateMs(v: unknown): number | null {
+  if (!(v instanceof Date) && typeof v !== "string" && typeof v !== "number") return null;
+  if (v === "") return null;
+  const ms = new Date(v).getTime();
+  return Number.isFinite(ms) && ms >= MIN_DATE_MS && ms <= MAX_DATE_MS ? ms : null;
+}
+
+/** dateMs as a UTCDate string, or null. */
+export function isoDate(v: unknown): string | null {
+  const ms = dateMs(v);
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
+// A message that can't be mapped is left out of the batch, so the caller
+// reports it as notFound and every other message is still returned. The log
+// names the message, not its content.
+function logUnmappable(mailbox: MailboxRow, uid: number, e: unknown): void {
+  log.warn(
+    { mailboxId: mailbox.id, uid, err: e instanceof Error ? e.name : typeof e },
+    "message could not be mapped, reported as notFound",
+  );
+}
+
 function headersToBuffer(headers: FetchMessageObject["headers"]): Buffer {
   if (Buffer.isBuffer(headers)) return headers;
   if (typeof headers === "string") return Buffer.from(headers, "utf8");
@@ -196,7 +231,9 @@ function rawFromFetch(msg: FetchMessageObject, headersFull: boolean): RawMeta {
     uid: msg.uid!,
     flags: new Set(msg.flags ?? []),
     size: msg.size ?? 0,
-    internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : Date.now(),
+    // receivedAt can't be null in JMAP: an INTERNALDATE that is missing or
+    // can't be read is taken as now.
+    internaldate: dateMs(msg.internalDate) ?? Date.now(),
     envelope: (msg.envelope as EnvelopeLike | undefined) ?? null,
     bodystructure: msg.bodyStructure ?? null,
     headersRaw: headersToBuffer(msg.headers),
@@ -224,14 +261,6 @@ function processMeta(account: AccountRow, mailbox: MailboxRow, raw: RawMeta): Pr
   return { raw, emailId, blobId, threadId, root, sel, headers };
 }
 
-// A malformed/missing IMAP date (bad INTERNALDATE, unparsable envelope
-// Date header) must not take down the whole Email/get batch it's part of --
-// fall back instead of letting toISOString() throw on an Invalid Date.
-function safeISOString(value: unknown, fallback: string): string {
-  const d = new Date(value as string | number | Date);
-  return isNaN(d.getTime()) ? fallback : d.toISOString();
-}
-
 function assembleEmail(
   account: AccountRow,
   mailbox: MailboxRow,
@@ -241,8 +270,6 @@ function assembleEmail(
 ): JmapEmail {
   const env = p.raw.envelope;
   const referencesIds = asMessageIds(p.headers, "References");
-  const epoch = new Date(0).toISOString();
-  const receivedAt = safeISOString(p.raw.internaldate, epoch);
   return {
     id: p.emailId,
     blobId: p.blobId,
@@ -252,7 +279,7 @@ function assembleEmail(
     },
     keywords: flagsToKeywords(Array.from(p.raw.flags ?? [])),
     size: p.raw.size,
-    receivedAt,
+    receivedAt: isoDate(p.raw.internaldate) ?? new Date(0).toISOString(),
     messageId: env?.messageId ? [stripBrackets(env.messageId)] : null,
     inReplyTo: env?.inReplyTo ? [stripBrackets(env.inReplyTo)] : null,
     references: referencesIds,
@@ -263,7 +290,7 @@ function assembleEmail(
     bcc: addr(env?.bcc),
     replyTo: addr(env?.replyTo),
     subject: env?.subject ?? null,
-    sentAt: env?.date ? safeISOString(env.date, receivedAt) : null,
+    sentAt: isoDate(env?.date),
     hasAttachment: p.sel.hasAttachment,
     preview,
     bodyStructure: p.root,
@@ -331,8 +358,9 @@ async function fetchBodyValuesBatched(
       )) {
         if (msg.uid != null && msg.bodyParts) rawByUid.set(msg.uid, msg.bodyParts);
       }
-    } catch {
+    } catch (e) {
       // fall through: members without raw parts get isEncodingProblem below
+      log.warn({ uids: g.members.map((m) => m.uid), partIds: g.partIds, ...imapErrorDetails(e) }, "body part FETCH failed");
     }
     for (const m of g.members) {
       const bodyParts = rawByUid.get(m.uid);
@@ -415,8 +443,9 @@ async function fetchPreviewsBatched(
         const decoded = decodeTransferEncoding(buf, t.encoding);
         out.set(m.uid, buildPreview(decodePartText(decoded, t.charset), t.isHtml));
       }
-    } catch {
+    } catch (e) {
       // best-effort: leave preview empty (and uncached) for this group
+      log.warn({ partId, uids: group.map((t) => t.uid), ...imapErrorDetails(e) }, "preview FETCH failed");
     }
   }
   return out;
@@ -454,13 +483,17 @@ export async function fetchEmailsBatch(
       (!needsFull || row.headers_full === 1)
     ) {
       try {
+        const envelope = JSON.parse(row.envelope) as EnvelopeLike | null;
+        const bodystructure = JSON.parse(row.bodystructure);
+        // Rows written before the guards above can hold the string "null".
+        if (!envelope || !bodystructure) throw new Error("incomplete cache row");
         raws.set(uid, {
           uid,
           flags: null,
           size: row.size ?? 0,
           internaldate: row.internaldate,
-          envelope: JSON.parse(row.envelope) as EnvelopeLike,
-          bodystructure: JSON.parse(row.bodystructure),
+          envelope,
+          bodystructure,
           headersRaw: Buffer.isBuffer(row.headers_raw) ? row.headers_raw : Buffer.from(row.headers_raw),
           headersFull: row.headers_full === 1,
           preview: row.preview,
@@ -476,8 +509,15 @@ export async function fetchEmailsBatch(
 
   if (missing.length > 0) {
     for await (const m of fetchByUid(client, missing, metaQuery(needsFull))) {
-      if (m.uid == null) continue;
-      raws.set(m.uid, rawFromFetch(m, needsFull));
+      // imapflow hands back every untagged FETCH that arrives during the
+      // command, including the FLAGS-only ones a server pushes when another
+      // session changes flags. Those carry no structure; keep the real answer.
+      if (m.uid == null || !m.bodyStructure || !m.envelope) continue;
+      try {
+        raws.set(m.uid, rawFromFetch(m, needsFull));
+      } catch (e) {
+        logUnmappable(mailbox, m.uid, e);
+      }
     }
   }
 
@@ -500,7 +540,11 @@ export async function fetchEmailsBatch(
       if (r && store) store.deleteEmailCacheUids(account.id, mailbox.id, [uid]);
       continue;
     }
-    processed.push(processMeta(account, mailbox, r));
+    try {
+      processed.push(processMeta(account, mailbox, r));
+    } catch (e) {
+      logUnmappable(mailbox, uid, e);
+    }
   }
 
   const wantsBodies =
@@ -577,16 +621,20 @@ export async function fetchEmailsBatch(
   }
 
   for (const p of processed) {
-    out.set(
-      p.raw.uid,
-      assembleEmail(
-        account,
-        mailbox,
-        p,
-        previewByUid.get(p.raw.uid) ?? "",
-        bodyValuesByUid.get(p.raw.uid) ?? {},
-      ),
-    );
+    try {
+      out.set(
+        p.raw.uid,
+        assembleEmail(
+          account,
+          mailbox,
+          p,
+          previewByUid.get(p.raw.uid) ?? "",
+          bodyValuesByUid.get(p.raw.uid) ?? {},
+        ),
+      );
+    } catch (e) {
+      logUnmappable(mailbox, p.raw.uid, e);
+    }
   }
   return out;
 }

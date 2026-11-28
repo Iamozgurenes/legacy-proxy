@@ -1,5 +1,8 @@
+import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { planSealedValues, sealPlace, verifyVaultKey, type SealPlace } from "../auth/credentials.js";
+import { log } from "../util/log.js";
 import type { Database as DB, Statement } from "better-sqlite3";
 
 export interface AccountRow {
@@ -10,6 +13,78 @@ export interface AccountRow {
   username: string;
   vault: Buffer;
   created_at: number;
+  /**
+   * Credential generation. It moves when a login stores a different password
+   * for the account, and when the mail server refuses the stored one; session
+   * tokens carry the generation they were issued under and stop working once
+   * it has moved on.
+   */
+  cred_gen: number;
+  /**
+   * 1 once the mail server refused the stored credentials: nothing logs in
+   * with them again until a login succeeds. Survives restarts.
+   */
+  cred_refused: number;
+  /** Refusals of the stored credentials in a row, while not yet marked refused. */
+  cred_refusals: number;
+  /** When the first of those refusals came (epoch ms), 0 when there are none. */
+  cred_first_refusal: number;
+  /**
+   * The credential tag of the sign-in that moved the generation last, when a
+   * sign-in did: sessions made with those credentials stay valid under the new
+   * generation. Null otherwise.
+   */
+  cred_rotated_by: string | null;
+  /**
+   * A check of the stored credentials that has no answer yet (see
+   * `openCredentialCheck`): the credentials it checks, the ones held before a
+   * sign-in with other credentials. Null when no check is open. The fields of
+   * the check are optional so rows made up outside the database need none.
+   */
+  cred_check_vault?: Buffer | null;
+  /** The credential tag of the sign-in that opened the check; its credentials are in `vault` meanwhile. */
+  cred_check_tag?: string | null;
+  /** When the check opened (epoch ms); identifies it. */
+  cred_check_since?: number;
+  /** Attempts the check made at the mail server so far. */
+  cred_check_attempts?: number;
+  /** When its last attempt started (epoch ms), 0 before the first. */
+  cred_check_last?: number;
+}
+
+/** Refusals of the stored credentials in a row before they are marked refused. */
+export const STORED_CREDENTIAL_ATTEMPTS = 3;
+/**
+ * The least time those refusals must span. A server that refuses logins for a
+ * moment (a restart, a store hiccup it reports as a refusal) does not mark
+ * anyone; a password that was really changed ends the sessions within this
+ * time, or at once when the owner signs in with the new one.
+ */
+export const STORED_CREDENTIAL_SPREAD_MS = 5 * 60_000;
+
+/**
+ * When the stored credentials may be tried again after a refusal (epoch ms;
+ * 0 when they have none pending). The attempts are spaced evenly over
+ * STORED_CREDENTIAL_SPREAD_MS, so the last one that may set the mark comes no
+ * earlier than that after the first.
+ *
+ * `requestedAt`: when a user's request that needs a connection started. After
+ * a single refusal, such a request made after it may try once right away (the
+ * refusal may have been a moment's hiccup); the attempt after that still waits
+ * for the end of the spread, so there are never more than three in it.
+ * Requests that were already waiting when the refusal came, and the IDLE
+ * worker, keep the spacing.
+ */
+export function nextStoredAttemptAt(
+  row: Pick<AccountRow, "cred_refusals" | "cred_first_refusal">,
+  requestedAt?: number,
+): number {
+  if (!row.cred_refusals) return 0;
+  if (row.cred_refusals === 1 && requestedAt !== undefined && requestedAt > row.cred_first_refusal) {
+    return row.cred_first_refusal;
+  }
+  const spacing = STORED_CREDENTIAL_SPREAD_MS / (STORED_CREDENTIAL_ATTEMPTS - 1);
+  return row.cred_first_refusal + row.cred_refusals * spacing;
 }
 
 export interface MailboxRow {
@@ -136,16 +211,34 @@ CREATE TABLE IF NOT EXISTS upload (
 );
 
 -- One row per account: the editable Identity properties (signatures, display
--- name, replyTo). The base identity is always derived from the IMAP
+-- name, replyTo, bcc). The base identity is always derived from the IMAP
 -- credentials; this table carries only the bits the client may edit.
 CREATE TABLE IF NOT EXISTS identity_settings (
   account_id      INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
   display_name    TEXT,
   reply_to        TEXT, -- JSON array of {name?, email}
+  bcc             TEXT, -- JSON array of {name?, email}
   text_signature  TEXT,
   html_signature  TEXT,
   updated_at      INTEGER NOT NULL
 );
+
+-- Further sending identities the user created with Identity/set (RFC 8621
+-- §6.3), next to the one derived from the login. Whether the mail server lets
+-- the login send as the address is its decision at submission time.
+CREATE TABLE IF NOT EXISTS identity_extra (
+  id              TEXT    PRIMARY KEY,
+  account_id      INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  email           TEXT    NOT NULL,
+  display_name    TEXT,
+  reply_to        TEXT, -- JSON array of {name?, email}
+  bcc             TEXT, -- JSON array of {name?, email}
+  text_signature  TEXT,
+  html_signature  TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS identity_extra_account_idx ON identity_extra(account_id, created_at);
 
 -- sortOrder is opaque to IMAP and lives only on the JMAP side. We keep it as
 -- a side table so the main mailbox row stays in sync with what LIST returns.
@@ -175,7 +268,113 @@ CREATE TABLE IF NOT EXISTS push_subscription (
   last_push_at      INTEGER
 );
 CREATE INDEX IF NOT EXISTS push_sub_account_idx ON push_subscription(account_id);
+
+-- Session tokens their holder ended with /api/logout, by SHA-256 of the token,
+-- kept until the token would have expired anyway.
+CREATE TABLE IF NOT EXISTS ended_session (
+  token_hash TEXT    PRIMARY KEY,
+  expires    INTEGER NOT NULL
+);
+
+-- A value sealed under the vault key, so a start with another key is refused
+-- before anything is changed (auth/credentials.ts planSealedValues).
+CREATE TABLE IF NOT EXISTS vault_check (
+  id    INTEGER PRIMARY KEY CHECK (id = 1),
+  value BLOB    NOT NULL
+);
+
+-- Providers discovery found for an email domain (auth/discovery.ts), kept
+-- once the mail server accepted a login, so accounts on them keep working
+-- across restarts. Host names and ports only, as JSON.
+CREATE TABLE IF NOT EXISTS discovered_provider (
+  domain   TEXT    PRIMARY KEY,
+  config   TEXT    NOT NULL,
+  saved_at INTEGER NOT NULL
+);
 `;
+
+// Columns added to tables that existing databases already have.
+const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
+  { table: "account", column: "cred_gen", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "cred_refused", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "cred_refusals", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "cred_rotated_by", definition: "TEXT" },
+  { table: "account", column: "cred_first_refusal", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "push_subscription", column: "cred_gen", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "cred_check_vault", definition: "BLOB" },
+  { table: "account", column: "cred_check_tag", definition: "TEXT" },
+  { table: "account", column: "cred_check_since", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "cred_check_attempts", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "cred_check_last", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "identity_settings", column: "bcc", definition: "TEXT" },
+  { table: "identity_extra", column: "bcc", definition: "TEXT" },
+];
+
+/**
+ * Makes database files readable and writable by their owner only (mode 0600).
+ * Where the volume refuses (a mount without POSIX modes), one warning names the
+ * files and the start goes on: the mode is a second line of defence behind the
+ * data directory's own permissions.
+ */
+export function ownerOnly(files: string[]): void {
+  const failed: string[] = [];
+  let reason = "";
+  for (const f of files) {
+    try {
+      fs.chmodSync(f, 0o600);
+    } catch (e) {
+      failed.push(f);
+      reason ||= (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+    }
+  }
+  if (failed.length) {
+    log.warn(
+      { files: failed, reason },
+      "could not make the database readable by its owner only (mode 0600); starting anyway. Restrict access to DATA_DIR another way.",
+    );
+  }
+}
+
+/** Logged once by a start that rewrote values an earlier version stored, with their counts. */
+export const SEALED_AGAIN_MESSAGE =
+  "this start rewrote values an earlier version stored, sealed again for their row; expected once after an upgrade or after restoring an old backup";
+
+/**
+ * The key check and the sealed credentials of a proxy.db, also of one an
+ * earlier version wrote (tables or columns it lacks count as empty). A row's
+ * stored credentials and the ones a check holds share the row's place.
+ */
+function sealedValues(db: DB): {
+  check: Buffer | null;
+  values: { id: number; column: string; value: Buffer; place: SealPlace }[];
+} {
+  const tables = new Set(
+    (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as { name: string }[]).map((t) => t.name),
+  );
+  const check = tables.has("vault_check")
+    ? ((db.prepare(`SELECT value FROM vault_check WHERE id = 1`).get() as { value: Buffer } | undefined)?.value ?? null)
+    : null;
+  if (!tables.has("account")) return { check, values: [] };
+  const withCheckVault = (db.prepare(`PRAGMA table_info(account)`).all() as { name: string }[]).some(
+    (c) => c.name === "cred_check_vault",
+  );
+  const rows = db
+    .prepare(`SELECT id, slug, vault, ${withCheckVault ? "cred_check_vault" : "NULL AS cred_check_vault"} FROM account`)
+    .all() as { id: number; slug: string; vault: Buffer; cred_check_vault: Buffer | null }[];
+  return {
+    check,
+    values: rows.flatMap((r) => [
+      { id: r.id, column: "vault", value: r.vault, place: sealPlace.account(r.slug) },
+      ...(r.cred_check_vault
+        ? [{ id: r.id, column: "cred_check_vault", value: r.cred_check_vault, place: sealPlace.account(r.slug) }]
+        : []),
+    ]),
+  };
+}
+
+// Clears an open check of the stored credentials, inside an UPDATE's SET list.
+const NO_CHECK =
+  "cred_check_vault = NULL, cred_check_tag = NULL, cred_check_since = 0, cred_check_attempts = 0, cred_check_last = 0";
 
 export class Store {
   readonly db: DB;
@@ -190,9 +389,73 @@ export class Store {
   // `.run()` can be reused freely.
   private stmts = new Map<string, Statement>();
 
-  constructor(dataDir: string) {
-    this.db = new Database(path.join(dataDir, "proxy.db"));
-    this.db.exec(SCHEMA);
+  /**
+   * Opens `proxy.db` in `dataDir`. With `vaultKey` (the server passes it) the
+   * sealed credentials are checked against the key first: a key that doesn't
+   * open them throws {@link VaultKeyMismatch} before any row is changed, and
+   * the first start of this version seals the values of earlier versions for
+   * their row (see planSealedValues).
+   */
+  constructor(dataDir: string, vaultKey?: Buffer) {
+    // The database holds the sealed mail credentials and, in clear, cached
+    // message metadata, previews, attachments and uploads: only the proxy's
+    // own user may read it. Permissions are set before SQLite opens the file,
+    // so the WAL and SHM files it creates next to it get the same; files from
+    // before this get them on the next start.
+    const file = path.join(dataDir, "proxy.db");
+    fs.closeSync(fs.openSync(file, "a", 0o600));
+    ownerOnly([file, `${file}-wal`, `${file}-shm`].filter((f) => fs.existsSync(f)));
+    this.db = new Database(file);
+    try {
+      this.db.exec(SCHEMA);
+      for (const { table, column, definition } of ADDED_COLUMNS) {
+        const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+        if (!columns.some((c) => c.name === column)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+        }
+      }
+      if (vaultKey) this.prepareSealedValues(vaultKey, file);
+    } catch (e) {
+      this.db.close();
+      throw e;
+    }
+  }
+
+  /** The start step of the sealed credentials, in one transaction (see planSealedValues). */
+  private prepareSealedValues(key: Buffer, file: string): void {
+    let credentials = 0;
+    this.db.transaction(() => {
+      const { check, values } = sealedValues(this.db);
+      const plan = planSealedValues(key, file, check, values);
+      for (const { index, value } of plan.reseal) {
+        const v = values[index]!;
+        credentials += this.db
+          .prepare(`UPDATE account SET ${v.column} = ? WHERE id = ? AND ${v.column} = ?`)
+          .run(value, v.id, v.value).changes;
+      }
+      if (plan.check) this.db.prepare(`INSERT OR REPLACE INTO vault_check(id, value) VALUES(1, ?)`).run(plan.check);
+    })();
+    // The one trace of what an earlier version (or a restored backup) left:
+    // counts only, never a value.
+    if (credentials) log.warn({ file, credentials }, SEALED_AGAIN_MESSAGE);
+  }
+
+  /**
+   * Throws VaultKeyMismatch when `vaultKey` doesn't open what `proxy.db` in
+   * `dataDir` holds, without writing anything (the file is opened read-only,
+   * and not created). The server checks every database this way before it
+   * opens any, so a mistyped key changes no file.
+   */
+  static verifyVaultKey(dataDir: string, vaultKey: Buffer): void {
+    const file = path.join(dataDir, "proxy.db");
+    if (!fs.existsSync(file)) return;
+    const db = new Database(file, { readonly: true, fileMustExist: true });
+    try {
+      const { check, values } = sealedValues(db);
+      verifyVaultKey(vaultKey, file, check, values);
+    } finally {
+      db.close();
+    }
   }
 
   /** Prepared statement for `sql`, compiled once and cached. */
@@ -209,16 +472,166 @@ export class Store {
     this.db.close();
   }
 
-  upsertAccount(p: { slug: string; kind: string; host: string; username: string; vault: Buffer }): AccountRow {
+  /** Keep the provider discovered for `domain` (JSON) after a login it served succeeded. */
+  saveDiscoveredProvider(domain: string, config: string): void {
+    this.prep(
+      `INSERT INTO discovered_provider(domain, config, saved_at) VALUES(?,?,?)
+       ON CONFLICT(domain) DO UPDATE SET config = excluded.config, saved_at = excluded.saved_at`,
+    ).run(domain, config, Date.now());
+  }
+
+  /** Every kept discovered provider. */
+  discoveredProviders(): { domain: string; config: string }[] {
+    return this.prep(`SELECT domain, config FROM discovered_provider`).all() as { domain: string; config: string }[];
+  }
+
+  /**
+   * Store the credentials a successful login proved, which clears a refused
+   * mark. `rotate` says they replaced what the row held: the credential
+   * generation then moves, which ends every session issued under the previous
+   * one except those made with the new credentials (tag `rotatedBy`), and the
+   * push subscriptions made under it except those made since `keepSince`.
+   */
+  upsertAccount(p: {
+    slug: string;
+    kind: string;
+    host: string;
+    username: string;
+    vault: Buffer;
+    rotate?: boolean;
+    rotatedBy?: string | null;
+    keepSince?: number;
+  }): AccountRow {
     const now = Date.now();
+    const before = this.getAccount(p.slug);
     const stmt = this.prep(
       `INSERT INTO account(slug, kind, host, username, vault, created_at)
        VALUES(?,?,?,?,?,?)
        ON CONFLICT(slug) DO UPDATE SET kind=excluded.kind, host=excluded.host,
-         username=excluded.username, vault=excluded.vault`,
+         username=excluded.username, vault=excluded.vault,
+         cred_gen = cred_gen + ?, cred_refused = 0, cred_refusals = 0, cred_first_refusal = 0,
+         cred_rotated_by = CASE WHEN ? THEN ? ELSE cred_rotated_by END`,
     );
-    stmt.run(p.slug, p.kind, p.host, p.username, p.vault, now);
-    return this.prep(`SELECT * FROM account WHERE slug = ?`).get(p.slug) as AccountRow;
+    const rotate = p.rotate ? 1 : 0;
+    stmt.run(p.slug, p.kind, p.host, p.username, p.vault, now, rotate, rotate, p.rotatedBy ?? null);
+    // Replaced credentials have nothing left to check.
+    if (rotate) this.prep(`UPDATE account SET ${NO_CHECK} WHERE slug = ?`).run(p.slug);
+    const row = this.prep(`SELECT * FROM account WHERE slug = ?`).get(p.slug) as AccountRow;
+    if (before && before.cred_gen !== row.cred_gen) this.endOldSubscriptions(row.id, row.cred_gen, p.keepSince);
+    if (before && (before.cred_gen !== row.cred_gen || before.cred_refused)) this.credentialListener?.(row.id);
+    return row;
+  }
+
+  /**
+   * The mail server refused the stored credentials of generation `gen`. After
+   * {@link STORED_CREDENTIAL_ATTEMPTS} refusals in a row that span at least
+   * {@link STORED_CREDENTIAL_SPREAD_MS} they are marked refused and the
+   * generation moves. Returns true when the account is marked. A refusal of
+   * credentials the row no longer holds is not counted.
+   */
+  noteCredentialRefusal(accountId: number, gen: number, now = Date.now()): boolean {
+    this.prep(
+      `UPDATE account SET cred_refusals = cred_refusals + 1,
+         cred_first_refusal = CASE WHEN cred_refusals = 0 THEN ? ELSE cred_first_refusal END
+       WHERE id = ? AND cred_gen = ? AND cred_refused = 0`,
+    ).run(now, accountId, gen);
+    const row = this.getAccountById(accountId);
+    if (!row) return true;
+    if (row.cred_refused) return true;
+    if (row.cred_refusals < STORED_CREDENTIAL_ATTEMPTS) return false;
+    if (now - row.cred_first_refusal < STORED_CREDENTIAL_SPREAD_MS) return false;
+    this.prep(
+      `UPDATE account SET cred_refused = 1, cred_refusals = 0, cred_first_refusal = 0,
+         cred_gen = cred_gen + 1, cred_rotated_by = NULL, ${NO_CHECK}
+       WHERE id = ?`,
+    ).run(accountId);
+    this.endOldSubscriptions(accountId, row.cred_gen + 1);
+    this.credentialListener?.(accountId);
+    return true;
+  }
+
+  /** The stored credentials just worked: refusals so far were not in a row. */
+  noteCredentialSuccess(accountId: number): void {
+    this.prep(`UPDATE account SET cred_refusals = 0, cred_first_refusal = 0 WHERE id = ? AND cred_refusals > 0`).run(
+      accountId,
+    );
+  }
+
+  /**
+   * A sign-in succeeded with credentials (`vault`, tag `tag`) other than the
+   * stored ones: open a check of the stored ones. Until it has an answer the
+   * row holds the new credentials, so everything the proxy opens for the
+   * account meanwhile logs in with credentials the server just accepted, and
+   * keeps the stored ones in `cred_check_vault`. The generation does not move.
+   * Returns the row, or undefined when a check is open already.
+   */
+  openCredentialCheck(accountId: number, p: { vault: Buffer; tag: string; since: number }): AccountRow | undefined {
+    // SQLite evaluates every SET expression on the row as it was, so the
+    // stored vault moves to cred_check_vault as the new one takes its place.
+    const changed = this.prep(
+      `UPDATE account SET cred_check_vault = vault, vault = ?, cred_check_tag = ?, cred_check_since = ?,
+         cred_check_attempts = 0, cred_check_last = 0
+       WHERE id = ? AND cred_check_tag IS NULL AND cred_refused = 0`,
+    ).run(p.vault, p.tag, p.since, accountId).changes;
+    return changed ? this.getAccountById(accountId) : undefined;
+  }
+
+  /** Count an attempt of the check opened at `since` (epoch ms) that starts `at`. */
+  noteCheckAttempt(accountId: number, since: number, at = Date.now()): void {
+    this.prep(
+      `UPDATE account SET cred_check_attempts = cred_check_attempts + 1, cred_check_last = ?
+       WHERE id = ? AND cred_check_tag IS NOT NULL AND cred_check_since = ?`,
+    ).run(at, accountId, since);
+  }
+
+  /**
+   * The answer to the check opened at `since`. "accepted": the server still
+   * takes the stored credentials, so both are valid; they go back in place
+   * and nothing moves. "refused": the new credentials replaced them; the
+   * generation moves, sessions made with the new credentials (the check's tag)
+   * stay valid, and so do the push subscriptions made since the check opened,
+   * because only those sessions were served meanwhile. Returns the row, or
+   * undefined when that check is no longer open.
+   */
+  answerCredentialCheck(accountId: number, since: number, answer: "accepted" | "refused"): AccountRow | undefined {
+    const sql =
+      answer === "accepted"
+        ? `UPDATE account SET vault = cred_check_vault, cred_refusals = 0, cred_first_refusal = 0, ${NO_CHECK}
+           WHERE id = ? AND cred_check_tag IS NOT NULL AND cred_check_vault IS NOT NULL AND cred_check_since = ?`
+        : `UPDATE account SET cred_gen = cred_gen + 1, cred_rotated_by = cred_check_tag,
+             cred_refused = 0, cred_refusals = 0, cred_first_refusal = 0, ${NO_CHECK}
+           WHERE id = ? AND cred_check_tag IS NOT NULL AND cred_check_since = ?`;
+    if (!this.prep(sql).run(accountId, since).changes) return undefined;
+    const row = this.getAccountById(accountId);
+    if (row && answer === "refused") {
+      this.endOldSubscriptions(row.id, row.cred_gen, since);
+      this.credentialListener?.(row.id);
+    }
+    return row;
+  }
+
+  /** Accounts with a check of their stored credentials still open, to resume after a restart. */
+  accountsWithOpenCheck(): AccountRow[] {
+    return this.prep(`SELECT * FROM account WHERE cred_check_tag IS NOT NULL`).all() as AccountRow[];
+  }
+
+  // Told when an account's credential generation moved or its refused mark
+  // was cleared, so the server can close what was opened under the old
+  // credentials (pooled connections, cached Basic logins) and start the IDLE
+  // worker over.
+  setCredentialListener(fn: ((accountId: number) => void) | undefined): void {
+    this.credentialListener = fn;
+  }
+  private credentialListener?: (accountId: number) => void;
+
+  /** Remember that a session token was ended, until it would have expired. */
+  endSession(tokenHash: string, expiresMs: number): void {
+    this.prep(`DELETE FROM ended_session WHERE expires <= ?`).run(Date.now());
+    this.prep(`INSERT OR REPLACE INTO ended_session(token_hash, expires) VALUES(?,?)`).run(tokenHash, expiresMs);
+  }
+
+  isSessionEnded(tokenHash: string): boolean {
+    return this.prep(`SELECT 1 FROM ended_session WHERE token_hash = ?`).get(tokenHash) !== undefined;
   }
 
   getAccount(slug: string): AccountRow | undefined {
@@ -227,6 +640,11 @@ export class Store {
 
   getAccountById(id: number): AccountRow | undefined {
     return this.prep(`SELECT * FROM account WHERE id = ?`).get(id) as AccountRow | undefined;
+  }
+
+  /** Whether any provider's account signs in with this address (in any letter case). */
+  hasAccountForUsername(username: string): boolean {
+    return this.prep(`SELECT 1 FROM account WHERE lower(username) = lower(?) LIMIT 1`).get(username.trim()) !== undefined;
   }
 
   // In-memory change log. Each entry records a single id-level mutation
@@ -255,7 +673,7 @@ export class Store {
     if (created.length === 0 && updated.length === 0 && destroyed.length === 0) {
       return this.getState(accountId, kind);
     }
-    const newState = this.bumpState(accountId, kind);
+    const newState = this.nextState(accountId, kind);
     const key = `${accountId}|${kind}`;
     const buf = this.changeLog.get(key) ?? [];
     for (const id of created) buf.push({ state: newState, action: "created", id });
@@ -282,7 +700,16 @@ export class Store {
     return buf.filter((e) => e.state > sinceState && e.state <= currentState);
   }
 
+  // A state move with no entries behind it (an IDLE arrival, a folder count
+  // that moved). The log can no longer account for the period, so drop it:
+  // `*/changes` then answers `cannotCalculateChanges` instead of an empty diff
+  // that hides the change.
   bumpState(accountId: number, kind: string): number {
+    this.changeLog.delete(`${accountId}|${kind}`);
+    return this.nextState(accountId, kind);
+  }
+
+  private nextState(accountId: number, kind: string): number {
     const row = this.prep(`SELECT state FROM state_log WHERE account_id = ? AND kind = ?`)
       .get(accountId, kind) as { state: number } | undefined;
     const next = (row?.state ?? 0) + 1;
@@ -312,28 +739,22 @@ export class Store {
 
   getIdentitySettings(accountId: number): IdentitySettings {
     const row = this.prep(
-        `SELECT display_name, reply_to, text_signature, html_signature FROM identity_settings WHERE account_id = ?`,
+        `SELECT display_name, reply_to, bcc, text_signature, html_signature FROM identity_settings WHERE account_id = ?`,
       )
       .get(accountId) as
       | {
           display_name: string | null;
           reply_to: string | null;
+          bcc: string | null;
           text_signature: string | null;
           html_signature: string | null;
         }
       | undefined;
-    if (!row) return { displayName: null, replyTo: null, textSignature: null, htmlSignature: null };
-    let replyTo: IdentitySettings["replyTo"] = null;
-    if (row.reply_to) {
-      try {
-        replyTo = JSON.parse(row.reply_to);
-      } catch {
-        replyTo = null;
-      }
-    }
+    if (!row) return { displayName: null, replyTo: null, bcc: null, textSignature: null, htmlSignature: null };
     return {
       displayName: row.display_name,
-      replyTo,
+      replyTo: parseAddressList(row.reply_to),
+      bcc: parseAddressList(row.bcc),
       textSignature: row.text_signature,
       htmlSignature: row.html_signature,
     };
@@ -395,6 +816,13 @@ export class Store {
       .run(p.id, p.accountId, p.ctype, p.body.length, p.body, Date.now());
   }
 
+  /** Bytes of uploads the account has stored now. */
+  uploadBytes(accountId: number): number {
+    return (
+      this.prep(`SELECT COALESCE(SUM(size), 0) AS n FROM upload WHERE account_id = ?`).get(accountId) as { n: number }
+    ).n;
+  }
+
   getUpload(id: string, accountId: number): { ctype: string; body: Buffer } | null {
     const row = this.prep(`SELECT ctype, body FROM upload WHERE id = ? AND account_id = ?`)
       .get(id, accountId) as { ctype: string; body: Buffer } | undefined;
@@ -433,12 +861,14 @@ export class Store {
     return new Map(rows.map((r) => [r.mailbox_id, r.sort_order]));
   }
 
+  // A subscription belongs to the account's credential generation when it is
+  // made, and ends when that generation moves (see endOldSubscriptions).
   insertPushSubscription(row: PushSubscriptionRow): void {
     this.prep(
         `INSERT INTO push_subscription(
            id, account_id, device_client_id, url, types,
-           expires, verification_code, verified, created_at, last_push_at
-         ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+           expires, verification_code, verified, created_at, last_push_at, cred_gen
+         ) VALUES(?,?,?,?,?,?,?,?,?,?, COALESCE((SELECT cred_gen FROM account WHERE id = ?), 0))`,
       )
       .run(
         row.id,
@@ -451,7 +881,22 @@ export class Store {
         row.verified ? 1 : 0,
         row.createdAt,
         row.lastPushAt ?? null,
+        row.accountId,
       );
+  }
+
+  /**
+   * The account's credential generation moved to `gen`: its push
+   * subscriptions made under an older one end. Those made since `keepSince`
+   * (epoch ms) belong to the sign-in that moved it and move along.
+   */
+  private endOldSubscriptions(accountId: number, gen: number, keepSince?: number): void {
+    if (keepSince !== undefined) {
+      this.prep(
+        `UPDATE push_subscription SET cred_gen = ? WHERE account_id = ? AND cred_gen = ? AND created_at >= ?`,
+      ).run(gen, accountId, gen - 1, keepSince);
+    }
+    this.prep(`DELETE FROM push_subscription WHERE account_id = ? AND cred_gen < ?`).run(accountId, gen);
   }
 
   getPushSubscription(id: string, accountId: number): PushSubscriptionRow | null {
@@ -469,13 +914,18 @@ export class Store {
   // Returns subs that should currently be receiving StateChange POSTs:
   // verified, not expired, with a non-empty types filter. The dispatcher uses
   // this on every fan-out so a freshly destroyed/expired sub stops receiving
-  // mid-flight without needing an explicit cache invalidation.
+  // mid-flight without needing an explicit cache invalidation. While a check
+  // of the stored credentials is open, subscriptions made before it get
+  // nothing: they belong to sessions the check holds. They deliver again when
+  // it ends "accepted" and are deleted when it ends "refused".
   activePushSubscriptions(accountId: number): PushSubscriptionRow[] {
     const now = Date.now();
     const rows = this.prep(
-        `SELECT * FROM push_subscription
-         WHERE account_id = ? AND verified = 1
-         AND (expires IS NULL OR expires > ?)`,
+        `SELECT p.* FROM push_subscription p
+         JOIN account a ON a.id = p.account_id
+         WHERE p.account_id = ? AND p.verified = 1
+         AND (p.expires IS NULL OR p.expires > ?)
+         AND (a.cred_check_tag IS NULL OR p.created_at >= a.cred_check_since)`,
       )
       .all(accountId, now) as PushRowRaw[];
     return rows.map(rowToPushSub);
@@ -483,12 +933,14 @@ export class Store {
 
   // Distinct list of accounts that need an IDLE worker right now. Used by the
   // PushIdleManager on startup and after every PushSubscription/set mutation
-  // to recompute who needs a connection held open.
+  // to recompute who needs a connection held open. An account whose stored
+  // credentials the mail server refused gets none until a login succeeds.
   accountsWithActivePushSubs(): number[] {
     const now = Date.now();
     const rows = this.prep(
-        `SELECT DISTINCT account_id FROM push_subscription
-         WHERE verified = 1 AND (expires IS NULL OR expires > ?)`,
+        `SELECT DISTINCT p.account_id FROM push_subscription p
+         JOIN account a ON a.id = p.account_id
+         WHERE p.verified = 1 AND (p.expires IS NULL OR p.expires > ?) AND a.cred_refused = 0`,
       )
       .all(now) as { account_id: number }[];
     return rows.map((r) => r.account_id);
@@ -665,19 +1117,77 @@ export class Store {
       .run(row.account_id, row.mailbox_id, row.uidvalidity, row.uidnext, row.messages, row.scanned_at);
   }
 
-  putIdentitySettings(accountId: number, s: IdentitySettings): void {
-    const replyJson = s.replyTo ? JSON.stringify(s.replyTo) : null;
+  listExtraIdentities(accountId: number): ExtraIdentity[] {
+    const rows = this.prep(
+        `SELECT id, email, display_name, reply_to, bcc, text_signature, html_signature
+           FROM identity_extra WHERE account_id = ? ORDER BY created_at, id`,
+      )
+      .all(accountId) as {
+        id: string;
+        email: string;
+        display_name: string | null;
+        reply_to: string | null;
+        bcc: string | null;
+        text_signature: string | null;
+        html_signature: string | null;
+      }[];
+    return rows.map((r) => ({
+      id: r.id,
+      email: r.email,
+      displayName: r.display_name,
+      replyTo: parseAddressList(r.reply_to),
+      bcc: parseAddressList(r.bcc),
+      textSignature: r.text_signature,
+      htmlSignature: r.html_signature,
+    }));
+  }
+
+  putExtraIdentity(accountId: number, e: ExtraIdentity): void {
+    const now = Date.now();
     this.prep(
-        `INSERT INTO identity_settings(account_id, display_name, reply_to, text_signature, html_signature, updated_at)
-         VALUES(?,?,?,?,?,?)
-         ON CONFLICT(account_id) DO UPDATE SET
+        `INSERT INTO identity_extra(id, account_id, email, display_name, reply_to, bcc, text_signature, html_signature, created_at, updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
            display_name = excluded.display_name,
            reply_to = excluded.reply_to,
+           bcc = excluded.bcc,
            text_signature = excluded.text_signature,
            html_signature = excluded.html_signature,
            updated_at = excluded.updated_at`,
       )
-      .run(accountId, s.displayName, replyJson, s.textSignature, s.htmlSignature, Date.now());
+      .run(
+        e.id,
+        accountId,
+        e.email,
+        e.displayName,
+        e.replyTo ? JSON.stringify(e.replyTo) : null,
+        e.bcc ? JSON.stringify(e.bcc) : null,
+        e.textSignature,
+        e.htmlSignature,
+        now,
+        now,
+      );
+  }
+
+  deleteExtraIdentity(accountId: number, id: string): boolean {
+    return this.prep(`DELETE FROM identity_extra WHERE account_id = ? AND id = ?`).run(accountId, id).changes > 0;
+  }
+
+  putIdentitySettings(accountId: number, s: IdentitySettings): void {
+    const replyJson = s.replyTo ? JSON.stringify(s.replyTo) : null;
+    const bccJson = s.bcc ? JSON.stringify(s.bcc) : null;
+    this.prep(
+        `INSERT INTO identity_settings(account_id, display_name, reply_to, bcc, text_signature, html_signature, updated_at)
+         VALUES(?,?,?,?,?,?,?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           reply_to = excluded.reply_to,
+           bcc = excluded.bcc,
+           text_signature = excluded.text_signature,
+           html_signature = excluded.html_signature,
+           updated_at = excluded.updated_at`,
+      )
+      .run(accountId, s.displayName, replyJson, bccJson, s.textSignature, s.htmlSignature, Date.now());
   }
 }
 
@@ -785,9 +1295,25 @@ function rowToPushSub(r: PushRowRaw): PushSubscriptionRow {
   };
 }
 
+export interface ExtraIdentity extends IdentitySettings {
+  id: string;
+  email: string;
+}
+
+/** A reply_to or bcc column: a JSON array of addresses, null when empty or unreadable. */
+function parseAddressList(json: string | null): IdentitySettings["replyTo"] {
+  if (!json) return null;
+  try {
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
 export interface IdentitySettings {
   displayName: string | null;
   replyTo: { name?: string | null; email: string }[] | null;
+  bcc: { name?: string | null; email: string }[] | null;
   textSignature: string | null;
   htmlSignature: string | null;
 }

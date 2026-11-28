@@ -12,6 +12,9 @@
 
 import { Buffer } from "node:buffer";
 import type { Credentials } from "../auth/credentials.js";
+import { JmapError } from "../jmap/errors.js";
+import { loginName } from "../auth/providers.js";
+import type { DavConfig } from "../util/config.js";
 import { log } from "../util/log.js";
 
 export interface CardDavOpts {
@@ -21,6 +24,26 @@ export interface CardDavOpts {
   basePath?: string;        // e.g. "/dav" - root of the DAV namespace
   principalPath?: string;   // override discovery, e.g. "/dav/addressbook/user@x.io/"
   creds: Credentials;
+  /** Discover calendar-home-set (RFC 4791) instead of addressbook-home-set. */
+  caldav?: boolean;
+}
+
+/**
+ * Client options for a provider's DAV entry. Provider settings apply to
+ * everyone who logs in through that provider, so a separate DAV login is
+ * only used for the mail login it names in `forUser`; everyone else, and
+ * every provider without one, gets the mail credentials.
+ */
+export function davOptions(cfg: DavConfig, mailCreds: Credentials): CardDavOpts {
+  const { username, password, forUser, localPartLogin, ...rest } = cfg;
+  const ownCreds = localPartLogin
+    ? { ...mailCreds, username: loginName({ localPartLogin }, mailCreds.username) }
+    : mailCreds;
+  if (!username && !password && !forUser) return { ...rest, creds: ownCreds };
+  // Also catches an unset $DAV_PASSWORD, which interpolates to "".
+  if (!username || !password || !forUser) throw new Error("DAV username, password and forUser must be set together");
+  const mine = forUser.toLowerCase() === mailCreds.username.toLowerCase();
+  return { ...rest, creds: mine ? { mech: "PLAIN", username, password } : ownCreds };
 }
 
 export interface AddressBookInfo {
@@ -92,7 +115,12 @@ const RESOURCE_LIST_TTL_MS = 15_000;
 const vcardCache = new Map<string, string>();
 const VCARD_CACHE_MAX = 5_000;
 
-function rememberVCard(key: string, data: string): void {
+// Also holds CalDAV iCalendar bodies (their keys carry the "|cal" identity).
+export function cachedBody(key: string): string | undefined {
+  return vcardCache.get(key);
+}
+
+export function rememberVCard(key: string, data: string): void {
   // Re-insert so a re-read moves the entry to the young end.
   vcardCache.delete(key);
   vcardCache.set(key, data);
@@ -108,6 +136,61 @@ function rememberVCard(key: string, data: string): void {
 // HTTP methods that only read. Anything else invalidates the cached book list.
 const READ_METHODS = new Set(["PROPFIND", "REPORT", "GET", "HEAD", "OPTIONS"]);
 
+// Redirects are followed by hand, at most this many hops, and only to the
+// configured origin (see absolutise).
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 4;
+
+/**
+ * Bounds on one exchange with the address book server: the deadline covers
+ * the request, its redirects and reading the answer; the size is that of the
+ * answer's body. Hitting either answers the JMAP call with serverUnavailable.
+ * Tests lower them.
+ */
+export const cardDavLimits = { timeoutMs: 30_000, maxResponseBytes: 20 * 1024 * 1024 };
+
+const isAbort = (e: unknown) =>
+  (e as { name?: unknown } | null)?.name === "TimeoutError" || (e as { name?: unknown } | null)?.name === "AbortError";
+const tooSlow = () => new JmapError("serverUnavailable", "the contacts server did not answer in time");
+const tooLarge = () => new JmapError("serverUnavailable", "the contacts server's answer is too large");
+
+async function fetchInTime(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    throw isAbort(e) ? tooSlow() : e;
+  }
+}
+
+/** The answer's body as text, refused once it passes cardDavLimits.maxResponseBytes. */
+async function readText(res: Response): Promise<string> {
+  const declared = Number(res.headers.get("content-length") ?? NaN);
+  if (declared > cardDavLimits.maxResponseBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > cardDavLimits.maxResponseBytes) {
+        await reader.cancel().catch(() => {});
+        throw tooLarge();
+      }
+      chunks.push(value);
+    }
+  } catch (e) {
+    if (e instanceof JmapError) throw e;
+    throw isAbort(e) ? tooSlow() : e;
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
 /**
  * Drop every memoised discovery result and book list. Production code never
  * needs this — a given account keeps talking to the same server — but tests
@@ -121,7 +204,7 @@ export function resetCardDavCaches(): void {
   vcardCache.clear();
 }
 
-function freshEntry<T extends { at: number }>(entry: T | undefined, ttl: number): T | null {
+export function freshEntry<T extends { at: number }>(entry: T | undefined, ttl: number): T | null {
   if (!entry) return null;
   if (Date.now() - entry.at >= ttl) return null;
   return entry;
@@ -132,14 +215,14 @@ export class CardDavClient {
   private readonly origin: string;
   private readonly authHeader: string;
   /** Cache identity: same server, same user => same discovery + book list. */
-  private readonly cacheKey: string;
+  protected readonly cacheKey: string;
 
   constructor(opts: CardDavOpts) {
     this.opts = opts;
     const proto = opts.secure ? "https" : "http";
     this.origin = `${proto}://${opts.host}:${opts.port}`;
     this.authHeader = buildAuth(opts.creds);
-    this.cacheKey = `${this.origin}|${opts.creds.username}|${opts.basePath ?? ""}|${opts.principalPath ?? ""}`;
+    this.cacheKey = `${this.origin}|${opts.creds.username}|${opts.basePath ?? ""}|${opts.principalPath ?? ""}${opts.caldav ? "|cal" : ""}`;
   }
 
   /** Find the principal URL via /.well-known/carddav (RFC 6764 §6). */
@@ -149,7 +232,7 @@ export class CardDavClient {
     const cached = freshEntry(discoveryCache.get(this.cacheKey), DISCOVERY_TTL_MS);
     if (cached?.principal) return cached.principal;
 
-    const start = this.opts.basePath ?? "/.well-known/carddav";
+    const start = this.opts.basePath ?? (this.opts.caldav ? "/.well-known/caldav" : "/.well-known/carddav");
     // 1. follow redirects from .well-known to the DAV root.
     const root = await this.followToCollection(start);
 
@@ -168,10 +251,11 @@ export class CardDavClient {
     if (cached?.home) return cached.home;
 
     const principal = await this.discoverPrincipal();
-    const homeXml = await this.propfind(principal, 0, [
-      "urn:ietf:params:xml:ns:carddav addressbook-home-set",
-    ]);
-    const found = pickHref(homeXml, "addressbook-home-set") ?? principal;
+    const homeSet = this.opts.caldav
+      ? "urn:ietf:params:xml:ns:caldav calendar-home-set"
+      : "urn:ietf:params:xml:ns:carddav addressbook-home-set";
+    const homeXml = await this.propfind(principal, 0, [homeSet]);
+    const found = pickHref(homeXml, splitProp(homeSet)[1]) ?? principal;
     const home = found.endsWith("/") ? found : found + "/";
     this.rememberDiscovery({ home });
     return home;
@@ -240,6 +324,53 @@ export class CardDavClient {
     return out;
   }
 
+  /**
+   * Whether `resourceHref` names a resource inside the address book at
+   * `bookHref`. A ContactCard id carries both, so this keeps an id to a card
+   * of that book. The resource must be a path, or an absolute URL on the DAV
+   * origin, whose segments begin with the book's and add at least one more.
+   * Empty segments (`//`, a trailing slash), a backslash, a query, a fragment,
+   * control characters, and any segment a server could take as `.` or `..`
+   * (see isDotSegment), also percent-encoded at any depth or in an overlong
+   * UTF-8 form, are refused.
+   */
+  isInBook(bookHref: string, resourceHref: string): boolean {
+    const book = this.localPath(bookHref);
+    const resource = this.localPath(resourceHref);
+    if (book === null || resource === null) return false;
+    if (/[\\?#\u0000-\u001f\u007f]/.test(resource)) return false;
+    const bookSegs = book.split("/").filter((s) => s !== "");
+    const segs = resource.split("/").slice(1);
+    if (segs.length <= bookSegs.length || segs.some((s) => s === "")) return false;
+    for (let i = 0; i < bookSegs.length; i++) {
+      if (decodeSegment(segs[i]!) !== decodeSegment(bookSegs[i]!)) return false;
+    }
+    return segs.every((s) => {
+      if (OVERLONG_UTF8.test(s)) return false;
+      const plain = unescapePathChars(s);
+      return plain !== null && plain.split(/[/\\]/).every((p) => !isDotSegment(p));
+    });
+  }
+
+  /** The path part of an href on this server; null for anything else. */
+  private localPath(href: string): string | null {
+    let path = href;
+    const abs = /^([a-z][a-z0-9+.-]*:)\/\/([^/?#\\]*)([\s\S]*)$/i.exec(href);
+    if (abs) {
+      let base: URL;
+      try {
+        base = new URL(`${abs[1]}//${abs[2]}/`);
+      } catch {
+        return null;
+      }
+      if (base.origin !== new URL(this.origin).origin || base.username || base.password) return null;
+      path = abs[3]!;
+    } else if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
+      return null;
+    }
+    return path.startsWith("/") && !path.startsWith("//") ? path : null;
+  }
+
   /** Current etag for a resource, from the cached listing of its collection. */
   private knownEtag(bookHref: string, href: string): string | null {
     const key = `${this.cacheKey}|${bookHref}`;
@@ -302,23 +433,24 @@ export class CardDavClient {
   async putResource(
     href: string,
     vcard: string,
-    opts: { ifMatch?: string | null } = {},
+    opts: { ifMatch?: string | null; contentType?: string; overwrite?: boolean } = {},
   ): Promise<{ etag: string | null }> {
-    const headers: Record<string, string> = { "Content-Type": "text/vcard; charset=utf-8" };
+    const headers: Record<string, string> = { "Content-Type": opts.contentType ?? "text/vcard; charset=utf-8" };
     if (opts.ifMatch) headers["If-Match"] = opts.ifMatch;
-    else headers["If-None-Match"] = "*";
+    else if (!opts.overwrite) headers["If-None-Match"] = "*";
     const res = await this.raw("PUT", href, vcard, headers);
     if (res.status === 412) throw new CardDavConflict(href);
     if (!res.ok) throw await httpError("PUT", href, res);
     return { etag: res.headers.get("etag") };
   }
 
-  /** Delete a vCard resource (or an address-book collection). Missing is fine. */
-  async deleteResource(href: string, opts: { ifMatch?: string | null } = {}): Promise<void> {
+  /** Delete a vCard resource (or an address-book collection). Missing is fine unless `mustExist`. */
+  async deleteResource(href: string, opts: { ifMatch?: string | null; mustExist?: boolean } = {}): Promise<void> {
     const headers: Record<string, string> = {};
     if (opts.ifMatch) headers["If-Match"] = opts.ifMatch;
     const res = await this.raw("DELETE", href, null, headers);
     if (res.status === 412) throw new CardDavConflict(href);
+    if (res.status === 404 && opts.mustExist) throw new JmapError("notFound", "no such resource");
     if (!res.ok && res.status !== 404) throw await httpError("DELETE", href, res);
   }
 
@@ -345,9 +477,9 @@ export class CardDavClient {
     if (!res.ok) throw await httpError("MKCOL", href, res);
     // 207 from an extended MKCOL means some property failed to set.
     if (res.status === 207) {
-      const text = await res.text();
+      const text = await readText(res);
       if (/HTTP\/1\.[01] (4\d\d|5\d\d)/.test(text)) {
-        throw new Error(`CardDAV MKCOL ${href} → property failure: ${text.slice(0, 200)}`);
+        throw new Error("CardDAV MKCOL: the server refused a property");
       }
     }
   }
@@ -373,49 +505,83 @@ export class CardDavClient {
       `</D:propertyupdate>`;
     const res = await this.raw("PROPPATCH", href, body, { "Content-Type": "application/xml; charset=utf-8" });
     if (!res.ok && res.status !== 207) throw await httpError("PROPPATCH", href, res);
-    const text = await res.text();
+    const text = await readText(res);
     if (/HTTP\/1\.[01] (4\d\d|5\d\d)/.test(text)) {
-      throw new Error(`CardDAV PROPPATCH ${href} → property failure: ${text.slice(0, 200)}`);
+      throw new Error("CardDAV PROPPATCH: the server refused a property");
     }
   }
 
   // -- low-level ----------------------------------------------------------
 
-  private async raw(
+  protected async raw(
     method: string,
     path: string,
     body: string | null,
     headers: Record<string, string> = {},
   ): Promise<Response> {
-    const url = absolutise(this.origin, path);
+    let url = absolutise(this.origin, path);
     // Any write invalidates the cached book list before it is issued: a PUT or
     // DELETE moves the collection's ctag (and so its JMAP state), and MKCOL /
     // PROPPATCH change the set itself. Dropping it up front rather than after
     // means a write that fails midway can't leave a stale list behind.
     if (!READ_METHODS.has(method.toUpperCase())) bookListCache.delete(this.cacheKey);
-    const res = await fetch(url, {
-      method,
-      headers: { Authorization: this.authHeader, ...headers },
-      ...(body === null ? {} : { body }),
-    });
-    log.debug({ method, url, status: res.status }, "carddav request");
-    return res;
+    // Redirects are followed here rather than by fetch, so every hop goes
+    // through absolutise: the request and its Authorization header stay on
+    // the configured origin, which also rules out a switch from https to http.
+    // The signal stays on the returned response, so the deadline also covers
+    // the caller reading its body.
+    const signal = AbortSignal.timeout(cardDavLimits.timeoutMs);
+    for (let hop = 0; ; hop++) {
+      const res = await fetchInTime(url, {
+        method,
+        headers: { Authorization: this.authHeader, ...headers },
+        ...(body === null ? {} : { body }),
+        redirect: "manual",
+        signal,
+      });
+      log.debug({ method, url, status: res.status }, "carddav request");
+      const location = REDIRECT_STATUSES.has(res.status) ? res.headers.get("location") : null;
+      if (!location) return res;
+      await res.body?.cancel().catch(() => {});
+      if (hop >= MAX_REDIRECTS) throw new Error("CardDAV: too many redirects");
+      url = this.redirectTarget(url, location);
+      // As fetch does: 303 turns the request into a GET without a body.
+      if (res.status === 303 && method !== "HEAD") {
+        method = "GET";
+        body = null;
+      }
+    }
+  }
+
+  /** Where a redirect from `current` leads; throws when it leaves the origin. */
+  private redirectTarget(current: string, location: string): string {
+    let target: string;
+    try {
+      target = new URL(location, current).href;
+    } catch {
+      throw new Error("CardDAV: invalid redirect");
+    }
+    return absolutise(this.origin, target);
   }
 
   private async followToCollection(path: string): Promise<string> {
     let url = absolutise(this.origin, path);
+    const signal = AbortSignal.timeout(cardDavLimits.timeoutMs);
     for (let i = 0; i < 4; i++) {
-      const res = await fetch(url, {
+      const res = await fetchInTime(url, {
         method: "PROPFIND",
         headers: { Authorization: this.authHeader, Depth: "0", "Content-Type": "application/xml" },
         body: '<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>',
         redirect: "manual",
+        signal,
       });
       log.debug({ url, status: res.status }, "carddav discovery probe");
+      // Only the status and Location are used.
+      await res.body?.cancel().catch(() => {});
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get("location");
         if (!loc) break;
-        url = absolutise(this.origin, loc);
+        url = this.redirectTarget(url, loc);
         continue;
       }
       // surface auth/server errors here so callers see a useful message
@@ -428,7 +594,7 @@ export class CardDavClient {
     throw new Error("CardDAV: too many redirects in discovery");
   }
 
-  private async propfind(path: string, depth: 0 | 1, props: string[]): Promise<string> {
+  protected async propfind(path: string, depth: 0 | 1, props: string[]): Promise<string> {
     const ns = collectNamespaces(props);
     const propXml = props.map((p) => {
       const [nsUri, name] = splitProp(p);
@@ -444,7 +610,7 @@ export class CardDavClient {
     return this.request("PROPFIND", path, body, { Depth: String(depth) });
   }
 
-  private async request(
+  protected async request(
     method: string,
     path: string,
     body: string,
@@ -455,7 +621,7 @@ export class CardDavClient {
       ...extra,
     });
     if (!res.ok && res.status !== 207) throw await httpError(method, path, res);
-    return await res.text();
+    return await readText(res);
   }
 }
 
@@ -466,10 +632,12 @@ export class CardDavConflict extends Error {
   }
 }
 
-async function httpError(method: string, path: string, res: Response): Promise<Error> {
-  const text = await res.text().catch(() => "");
+// The message reaches JMAP clients as an error description, so it carries the
+// status code only: nothing of the server's answer, not even its reason phrase.
+export async function httpError(method: string, path: string, res: Response): Promise<Error> {
+  await res.body?.cancel().catch(() => {});
   log.warn({ method, path, status: res.status }, "carddav request failed");
-  return new Error(`CardDAV ${method} ${path} → ${res.status} ${res.statusText}: ${text.slice(0, 200)}`);
+  return new Error(`CardDAV ${method} failed with status ${res.status}`);
 }
 
 // -----------------------------------------------------------------------
@@ -491,11 +659,66 @@ function buildAuth(c: Credentials): string {
   throw new Error(`unsupported carddav auth mech: ${c.mech}`);
 }
 
+/**
+ * The URL a request for `pathOrUrl` goes to. A path is taken relative to the
+ * configured origin. An absolute URL, whether it came from the server (a
+ * multistatus href, a Location header) or anywhere else, is accepted only
+ * when it has the same scheme, host and port and no user name; anything else
+ * throws, so no request is sent.
+ */
 function absolutise(origin: string, pathOrUrl: string): string {
-  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
-  if (!pathOrUrl.startsWith("/")) pathOrUrl = "/" + pathOrUrl;
-  return origin + pathOrUrl;
+  const raw = /^[a-z][a-z0-9+.-]*:/i.test(pathOrUrl)
+    ? pathOrUrl
+    : origin + (pathOrUrl.startsWith("/") ? "" : "/") + pathOrUrl;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("CardDAV: invalid address");
+  }
+  if (url.origin !== new URL(origin).origin || url.username || url.password) {
+    throw new Error("CardDAV: refused an address outside the configured server");
+  }
+  return url.href;
 }
+
+/** One path segment, percent-decoded once; as it is when it doesn't decode. */
+function decodeSegment(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/**
+ * Undo percent-encoding of `.`, `/`, `\`, `%`, `;`, NUL, space and tab until
+ * nothing changes, so a dot segment shows however often it was encoded. Null
+ * when it is still changing after more rounds than any server decodes.
+ */
+function unescapePathChars(s: string): string | null {
+  let cur = s;
+  for (let i = 0; i < 5; i++) {
+    const next = cur.replace(/%(2e|2f|5c|25|3b|00|20|09)/gi, (m) => String.fromCharCode(parseInt(m.slice(1), 16)));
+    if (next === cur) return cur;
+    cur = next;
+  }
+  return null;
+}
+
+/**
+ * A segment a server could take as `.` or `..`: nothing but dots, optionally
+ * followed by what some servers cut off before resolving the path (a path
+ * parameter after `;` in servlet containers, everything after a NUL, trailing
+ * whitespace). `.hidden.vcf` or `..vcf` are names, not references.
+ */
+function isDotSegment(p: string): boolean {
+  return /^\.+(?:[;\u0000\s][\s\S]*)?$/.test(p);
+}
+
+// Overlong UTF-8 forms (a "." written as %c0%ae and the like), which no
+// encoder writes and some servers decode to a dot or a slash.
+const OVERLONG_UTF8 = /%(?:c0|c1)|%e0%[89][0-9a-f]|%f0%8[0-9a-f]/i;
 
 function leafName(href: string): string {
   const trimmed = href.replace(/\/+$/, "");
@@ -503,7 +726,7 @@ function leafName(href: string): string {
   return decodeURIComponent(idx >= 0 ? trimmed.slice(idx + 1) : trimmed);
 }
 
-function escapeXml(s: string): string {
+export function escapeXml(s: string): string {
   return s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -532,6 +755,7 @@ function collectNamespaces(props: string[]): { prefix(uri: string): string; decl
   const map = new Map<string, string>([
     ["DAV:", "D"],
     ["urn:ietf:params:xml:ns:carddav", "C"],
+    ["urn:ietf:params:xml:ns:caldav", "CAL"],
     ["http://calendarserver.org/ns/", "CS"],
   ]);
   for (const p of props) {
@@ -586,11 +810,11 @@ export function textOf(chunk: string, localName: string): string | null {
 export function hasResourceType(chunk: string, localName: string): boolean {
   const block = textOf(chunk, "resourcetype");
   if (block !== null) {
-    return new RegExp(`<(?:[A-Za-z][\\w-]*:)?${localName}\\b`, "i").test(block);
+    return new RegExp(`<(?:[A-Za-z][\\w-]*:)?${localName}(?![\\w-])`, "i").test(block);
   }
   // Some servers return resourcetype as a self-closing wrapper; fall back to a
   // raw scan of the chunk.
-  return new RegExp(`<(?:[A-Za-z][\\w-]*:)?resourcetype\\b[^>]*>[\\s\\S]*?<(?:[A-Za-z][\\w-]*:)?${localName}\\b`, "i").test(chunk);
+  return new RegExp(`<(?:[A-Za-z][\\w-]*:)?resourcetype\\b[^>]*>[\\s\\S]*?<(?:[A-Za-z][\\w-]*:)?${localName}(?![\\w-])`, "i").test(chunk);
 }
 
 /** Pick the first href inside the named element, e.g. <addressbook-home-set><href>…</href></addressbook-home-set>. */
@@ -604,14 +828,24 @@ export function pickHref(xml: string, parentLocalName: string): string | null {
   return extractHref(m[1]);
 }
 
+const NAMED_ENTITIES: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
+
+/**
+ * Element text as XML defines it, in one pass: a CDATA section is taken as it
+ * is, and each entity or character reference outside one is decoded once. A
+ * character reference that names no XML character (beyond U+10FFFF, a
+ * surrogate, U+0000) stays as written.
+ */
 function decodeXmlText(s: string): string {
-  return s
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, p1: string) => p1)
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, h: string) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_m, d: string) => String.fromCodePoint(parseInt(d, 10)))
-    .replace(/&amp;/g, "&");
+  return s.replace(
+    /<!\[CDATA\[([\s\S]*?)\]\]>|&(lt|gt|quot|apos|amp|#x[0-9a-fA-F]+|#[0-9]+);/g,
+    (m, cdata: string | undefined, ref: string) => {
+      if (cdata !== undefined) return cdata;
+      const named = NAMED_ENTITIES[ref];
+      if (named !== undefined) return named;
+      const cp = ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+      const valid = cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+      return valid ? String.fromCodePoint(cp) : m;
+    },
+  );
 }

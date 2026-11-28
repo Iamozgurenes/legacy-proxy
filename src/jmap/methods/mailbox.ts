@@ -1,10 +1,12 @@
 import type { ImapFlow } from "imapflow";
 import type { AccountRow, Store } from "../../state/store.js";
+import type { ImapPool } from "../../imap/pool.js";
 import { inferRole } from "../../mapping/mailboxRoles.js";
 import { decodeMailboxId, encodeMailboxId } from "../../mapping/ids.js";
 import { decodeCounterState, encodeCounterState } from "../../state/states.js";
 import { JmapError, accountNotFound, invalidArguments, notFound } from "../errors.js";
 import { changesFromLog } from "./_shared.js";
+import { log } from "../../util/log.js";
 import {
   changesOrCannotCalculate,
   queryChangesOrCannotCalculate,
@@ -48,26 +50,107 @@ export interface MailboxJson {
 interface ListCacheEntry {
   list: MailboxJson[];
   state: number;
+  /** The account's Email state when the LIST went out (see `opts.matchEmailState`). */
+  emailState: number;
   refreshedAt: number;
 }
 const listCache = new Map<number, ListCacheEntry>();
 const LIST_CACHE_HARD_TTL_MS = 30_000;
+const LIST_CACHE_STALE_MS = 30 * 60_000;
+const listRefresh = new Map<number, Promise<void>>();
 
+// What the last LIST reported for each folder, by account and path. With
+// LIST-STATUS this costs nothing extra, and it lets the thread index tell a
+// folder that has not changed without SELECTing it.
+export interface LiveMailboxStatus {
+  uidValidity: number;
+  uidNext: number;
+  messages: number;
+  /**
+   * HIGHESTMODSEQ (RFC 7162), when the server has CONDSTORE. It moves with
+   * every change in the folder, flags and keywords included, so a search
+   * result for the folder holds as long as it doesn't.
+   */
+  highestModseq?: number;
+}
+const liveStatus = new Map<number, Map<string, LiveMailboxStatus>>();
+
+export function liveMailboxStatus(accountId: number, path: string): LiveMailboxStatus | undefined {
+  return liveStatus.get(accountId)?.get(path);
+}
+
+function scheduleListRefresh(pool: ImapPool, account: AccountRow, store: Store): void {
+  if (listRefresh.has(account.id)) return;
+  const job = (async () => {
+    let lease: { client: ImapFlow; release: () => void } | null = null;
+    try {
+      lease = await pool.acquire(account, "bulk");
+      await listMailboxes(lease.client, account, store, { force: true });
+    } catch (err) {
+      log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "mailbox list refresh failed",
+      );
+    } finally {
+      lease?.release();
+    }
+  })();
+  listRefresh.set(account.id, job);
+  void job.finally(() => {
+    if (listRefresh.get(account.id) === job) listRefresh.delete(account.id);
+  });
+}
+
+/**
+ * `matchEmailState` also refreshes when the Email state moved since the last
+ * LIST: a flag changed on another device moves only that, and a caller that
+ * relies on the folders' HIGHESTMODSEQ (the account-wide Email/query) must
+ * not judge by statuses from before the change.
+ *
+ * A list past the short TTL but younger than 30 minutes, whose mailbox and
+ * email states still match, is returned immediately. The recount runs on the
+ * bulk connection. A state mismatch, including an IDLE bump, still waits for
+ * a new LIST.
+ */
 export async function listMailboxes(
   client: ImapFlow,
   account: AccountRow,
   store: Store,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; matchEmailState?: boolean; pool?: ImapPool } = {},
 ): Promise<MailboxJson[]> {
   if (!opts.force) {
     const cached = listCache.get(account.id);
     if (cached) {
-      const fresh = Date.now() - cached.refreshedAt < LIST_CACHE_HARD_TTL_MS;
+      const age = Date.now() - cached.refreshedAt;
+      const fresh = age < LIST_CACHE_HARD_TTL_MS;
       const stateMatch = cached.state === store.getState(account.id, "mailbox");
-      if (fresh && stateMatch) return cached.list;
+      const emailMatch = !opts.matchEmailState || cached.emailState === store.getState(account.id, "email");
+      if (fresh && stateMatch && emailMatch) return cached.list;
+      if (opts.pool && stateMatch && emailMatch && age < LIST_CACHE_STALE_MS) {
+        scheduleListRefresh(opts.pool, account, store);
+        return cached.list;
+      }
     }
   }
-  const list = await client.list({ statusQuery: { messages: true, unseen: true } });
+  // Taken before the LIST, so a change that lands while it runs leaves the
+  // entry looking older than it is, never newer.
+  const mailboxState = store.getState(account.id, "mailbox");
+  const emailState = store.getState(account.id, "email");
+  const list = await client.list({
+    statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
+  });
+  const statusByPath = new Map<string, LiveMailboxStatus>();
+  for (const it of list) {
+    const st = it.status;
+    if (st?.uidNext == null || st.uidValidity == null || st.messages == null) continue;
+    statusByPath.set(it.path, {
+      uidValidity: Number(st.uidValidity),
+      uidNext: Number(st.uidNext),
+      messages: st.messages,
+      ...(st.highestModseq != null ? { highestModseq: Number(st.highestModseq) } : {}),
+    });
+  }
+  liveStatus.set(account.id, statusByPath);
   const idByPath = new Map<string, number>();
 
   const upsert = store.prep(
@@ -158,10 +241,17 @@ export async function listMailboxes(
   }));
   listCache.set(account.id, {
     list: projected,
-    state: store.getState(account.id, "mailbox"),
+    state: mailboxState,
+    emailState,
     refreshedAt: Date.now(),
   });
   return projected;
+}
+
+/** Forget every account's cached folder list and statuses (tests start each from scratch). */
+export function resetMailboxListCache(): void {
+  listCache.clear();
+  liveStatus.clear();
 }
 
 // Force the next listMailboxes() call to re-run LIST (used after Mailbox/set).
@@ -224,7 +314,7 @@ function leafName(path: string): string {
 
 export async function mailboxGet(
   args: { accountId: string; ids: string[] | null; properties?: string[] | null },
-  ctx: { account: AccountRow; client: ImapFlow; store: Store },
+  ctx: { account: AccountRow; client: ImapFlow; store: Store; pool?: ImapPool },
 ): Promise<{ accountId: string; state: string; list: Partial<MailboxJson>[]; notFound: string[] }> {
   if (typeof args.accountId !== "string") throw invalidArguments("accountId is required");
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
@@ -234,7 +324,7 @@ export async function mailboxGet(
   if (args.properties != null && !Array.isArray(args.properties)) {
     throw invalidArguments("properties must be an array or null");
   }
-  const all = await listMailboxes(ctx.client, ctx.account, ctx.store);
+  const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { pool: ctx.pool });
   const list = args.ids ? all.filter((m) => args.ids!.includes(m.id)) : all;
   const notFound = args.ids ? args.ids.filter((id) => !all.some((m) => m.id === id)) : [];
   // RFC 8620 §5.1: if `properties` is given, return only those properties (id
@@ -278,7 +368,7 @@ export interface MailboxQueryArgs {
 // parentId, role). Sort is best-effort: we order by sortOrder then name.
 export async function mailboxQuery(
   args: MailboxQueryArgs,
-  ctx: { account: AccountRow; client: ImapFlow; store: Store },
+  ctx: { account: AccountRow; client: ImapFlow; store: Store; pool?: ImapPool },
 ): Promise<{
   accountId: string;
   queryState: string;
@@ -288,7 +378,7 @@ export async function mailboxQuery(
   ids: string[];
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
-  const all = await listMailboxes(ctx.client, ctx.account, ctx.store);
+  const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { pool: ctx.pool });
   let result = all;
   const f = args.filter;
   if (f) {

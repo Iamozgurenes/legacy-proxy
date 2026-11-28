@@ -10,7 +10,7 @@ describe("JMAP back-references", () => {
   it("rejects when previous call mismatches", () => {
     const prior = { c1: { name: "Foo/get", result: {} } };
     const args = { "#ids": { resultOf: "c1", name: "Mailbox/get", path: "/x" } };
-    expect(() => resolveArgs(args, prior)).toThrow(/invalidResultReference/);
+    expect(() => resolveArgs(args, prior)).toThrow(expect.objectContaining({ type: "invalidResultReference" }));
   });
   it("jsonPointer walks objects and arrays", () => {
     expect(jsonPointer({ a: { b: [10, 20, 30] } }, "/a/b/2")).toBe(30);
@@ -48,6 +48,30 @@ describe("JMAP back-references", () => {
       accountId: "1",
       create: { sub1: { emailId: "real-id-42" } },
     });
+  });
+  it("never lets a __proto__ key set the prototype of a resolved object", () => {
+    const isPlain = (o: unknown) => Object.getPrototypeOf(o) === Object.prototype;
+    // A key parsed from JSON, at the top and nested.
+    const parsed = JSON.parse('{"accountId":"1","__proto__":{"marker":true},"update":{"__proto__":{"marker":true}}}');
+    const a = resolveArgs(parsed, {}) as Record<string, Record<string, unknown>>;
+    expect(isPlain(a) && isPlain(a.update)).toBe(true);
+    expect("marker" in a || "marker" in a.update!).toBe(false);
+
+    // A creation id the client named "__proto__" in the request's createdIds.
+    const b = resolveArgs({ update: { "#x": { marker: true } } }, {}, new Map([["x", "__proto__"]])) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(isPlain(b.update)).toBe(true);
+    expect("marker" in b.update!).toBe(false);
+
+    // A top-level result reference named #__proto__.
+    const c = resolveArgs(
+      { "#__proto__": { resultOf: "c1", name: "Email/query", path: "/ids" } },
+      { c1: { name: "Email/query", result: { ids: { marker: true } } } },
+    ) as Record<string, unknown>;
+    expect(isPlain(c)).toBe(true);
+    expect("marker" in c).toBe(false);
   });
 });
 

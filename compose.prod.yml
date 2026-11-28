@@ -1,10 +1,10 @@
 services:
   legacy-proxy:
-    image: ghcr.io/bulwarkmail/legacy-proxy:latest
+    image: ghcr.io/bulwarkmail/legacy-proxy:1.0
     pull_policy: always
     restart: unless-stopped
     ports:
-      - "${PORT:-8080}:8080"
+      - "127.0.0.1:${PORT:-8080}:8080"
     env_file:
       - .env
     environment:

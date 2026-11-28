@@ -15,15 +15,17 @@ describe("flags ↔ keywords", () => {
   it("preserves user-defined flags case-insensitively", () => {
     expect(flagToKeyword("MyLabel")).toBe("mylabel");
     expect(keywordToFlag("mylabel")).toBe("mylabel");
+    expect(keywordToFlag("$label:pink")).toBe("$label:pink");
   });
-  it("rejects unsafe custom keywords", () => {
-    expect(() => keywordToFlag("bad space")).toThrow();
-    expect(() => keywordToFlag("bad(paren")).toThrow();
-    expect(() => keywordToFlag("")).toThrow();
+  it("accepts every atom character, the slash of nested tags included", () => {
+    expect(keywordToFlag("$label:red")).toBe("$label:red");
+    expect(keywordToFlag("project/2026")).toBe("project/2026");
   });
-  it("allows the full RFC 8621 keyword character set, slash and colon included", () => {
-    // Nested tags (webmail's own) key on exactly these: `$label:work/clients`.
-    expect(keywordToFlag("$label:work/clients")).toBe("$label:work/clients");
+  it("rejects what neither an IMAP atom nor a JMAP keyword may contain", () => {
+    for (const bad of ["bad space", "bad*star", 'bad"quote', "bad(paren", "bad]bracket", "bad%percent", "\\Seen", "tab\there", "accentué", ""]) {
+      expect(() => keywordToFlag(bad), bad).toThrow();
+    }
+    expect(() => keywordToFlag("x".repeat(256))).toThrow();
   });
   it("roundtrips a flag set", () => {
     const flags = ["\\Seen", "\\Flagged", "MyLabel"];

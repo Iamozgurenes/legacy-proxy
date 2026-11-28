@@ -30,11 +30,11 @@ describe("SieveClient connect timeout", () => {
       host: "127.0.0.1",
       port,
       creds: { mech: "PLAIN", username: "a", password: "b" },
-      connectTimeoutMs: 200,
+      timeoutMs: 200,
     });
 
     const start = Date.now();
-    await expect(client.connect()).rejects.toThrow(/timed out/i);
+    await expect(client.connect()).rejects.toThrow(/no answer to connect/i);
     expect(Date.now() - start).toBeLessThan(2000);
   });
 
@@ -45,7 +45,7 @@ describe("SieveClient connect timeout", () => {
       host: "127.0.0.1",
       port: 1,
       creds: { mech: "PLAIN", username: "a", password: "b" },
-      connectTimeoutMs: 5000,
+      timeoutMs: 5000,
     });
     await expect(client.connect()).rejects.toThrow();
   });
