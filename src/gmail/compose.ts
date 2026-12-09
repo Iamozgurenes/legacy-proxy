@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { simpleParser } from "mailparser";
-import { buildRfc822, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
+import { buildRfc822, isReservedHeader, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
 import { JmapError } from "../jmap/errors.js";
 import { SIDE_RESPONSES, type MethodTable } from "../jmap/router.js";
 import { GmailNotSent, type GmailApi } from "./api.js";
@@ -285,10 +285,9 @@ export class GmailCompose {
     )
       fail("invalidProperties", "New mail must be a draft");
     const keywords = obj(input.keywords ?? { $draft: true });
-    if (
-      keywords.$draft !== true ||
-      Object.entries(keywords).some(([k, v]) => v !== true || !["$draft", "$seen"].includes(k))
-    )
+    // A draft opened in a client brings its tags along ($label:..., $flagged).
+    // Gmail's new draft carries none of them: they are dropped, as on import.
+    if (keywords.$draft !== true || Object.values(keywords).some((v) => v !== true))
       fail("invalidProperties", "Unsupported draft keywords");
   }
   /** Gmail labels for an Email/import that files mail somewhere other than Drafts.
@@ -373,10 +372,24 @@ export class GmailCompose {
       "htmlBody",
       "attachments",
       "bodyStructure",
-      "header:Disposition-Notification-To:asText",
     ]);
-    for (const k of Object.keys(input))
-      if (!permitted.has(k)) fail("invalidProperties", "Unsupported draft property");
+    // header:<Name>:asText[:all] (RFC 8621 §4.1.3) for headers the proxy
+    // doesn't write itself, such as User-Agent and Autocrypt.
+    const extraHeaders: { name: string; value: string }[] = [];
+    const seenHeaders = new Set<string>();
+    for (const k of Object.keys(input)) {
+      if (permitted.has(k)) continue;
+      const [, name, all] = /^header:([!-9;-~]+):asText(:all)?$/.exec(k) ?? [];
+      if (!name || isReservedHeader(name) || seenHeaders.has(name.toLowerCase()))
+        return fail("invalidProperties", "Unsupported draft property");
+      seenHeaders.add(name.toLowerCase());
+      const value = input[k];
+      if (value == null) continue;
+      if (all && (!Array.isArray(value) || value.length > 100)) fail("invalidProperties", "Invalid header value");
+      const receipt = name.toLowerCase() === "disposition-notification-to";
+      for (const v of all ? (value as unknown[]) : [value])
+        extraHeaders.push({ name, value: receipt ? address(v) : line(v) });
+    }
     for (const key of ["from", "sender", "to", "cc", "bcc", "replyTo"])
       if (input[key] != null) {
         if (!Array.isArray(input[key]) || (input[key] as unknown[]).length > 500)
@@ -411,8 +424,7 @@ export class GmailCompose {
     for (const v of Object.values(values))
       if (typeof obj(v).value !== "string") fail("invalidProperties", "Invalid body value");
     const create = { ...input } as JmapEmailCreate;
-    const receipt = input["header:Disposition-Notification-To:asText"];
-    if (receipt != null) create.headers = [{ name: "Disposition-Notification-To", value: address(receipt) }];
+    if (extraHeaders.length) create.headers = extraHeaders;
     const list = (value: unknown): BodyStructurePart[] => {
       if (value == null) return [];
       if (!Array.isArray(value)) fail("invalidProperties", "Invalid body parts");
@@ -463,6 +475,8 @@ export class GmailCompose {
               "Attachment is unavailable; reattach the file. The previous draft is retained.",
             );
           }
+          // A part of the draft this one replaces: that draft is deleted next.
+          if (!p.blobId.startsWith("gu_")) this.c.store.keepPart(this.c.email, p.blobId, data!.body, data!.type);
           blobs.set(p.blobId, { body: data!.body, ctype: data!.type });
         }
         total += blobs.get(p.blobId)!.body.length;
@@ -988,6 +1002,24 @@ export class GmailCompose {
           state: identityState(list),
           list: ids ? list.filter((i) => ids.includes(i.id)) : list,
           notFound: (ids ?? []).filter((id) => !list.some((i) => i.id === id)),
+        };
+      },
+      // The state is a hash of the list, with no history behind it: from the
+      // current state the answer is "nothing changed", from any other one the
+      // client has to fetch the list again.
+      "Identity/changes": async (a) => {
+        await this.check(a);
+        if (typeof a.sinceState !== "string") fail("invalidArguments", "Invalid sinceState");
+        const state = identityState(await this.listed());
+        if (a.sinceState !== state) fail("cannotCalculateChanges", "Fetch the identities again with Identity/get");
+        return {
+          accountId: this.c.accountId,
+          oldState: state,
+          newState: state,
+          hasMoreChanges: false,
+          created: [],
+          updated: [],
+          destroyed: [],
         };
       },
       // Signatures are kept here; addresses, names and reply-to are configured in Gmail.

@@ -68,6 +68,12 @@ const LABELS_TTL = 10 * 60_000;
 const SEND_AS_TTL = 60 * 60_000;
 /** The smallest page worth starting early or reading ahead: below it the query is a count or a probe, not a list. */
 const LIST_FROM = 5;
+/**
+ * How far a folder page given by anchor walks the folder's listing, newest
+ * first, looking for the anchor: 10 listing calls. An anchor further down
+ * falls back to enumerating the whole folder.
+ */
+const ANCHOR_WALK = 5000;
 /** Threads re-read after a change, newest last in Gmail's history. */
 const ARRIVALS_WARMED = 10;
 /** New mail read whole as it arrives. */
@@ -196,28 +202,26 @@ function withoutSpamTrash(filter: unknown): unknown {
  * Whether a search reaches into Trash and Spam. One confined to another folder
  * leaves them out, as that folder's own listing does: a draft moved to Trash
  * keeps its DRAFT label for 30 days and would otherwise turn up in Drafts.
+ * A search for the $draft keyword is the Drafts folder too, unless it names
+ * Trash or Spam itself.
  */
 function searchesBins(filter: unknown): boolean {
   if (!filter || typeof filter !== "object") return true;
   const f = filter as Record<string, unknown>;
-  const parts: unknown[] =
+  const parts: Record<string, unknown>[] = (
     f.operator === undefined
       ? [f]
       : f.operator === "AND" && Array.isArray(f.conditions)
         ? f.conditions
-        : [];
-  return !parts.some((c) => {
-    const id =
-      c && typeof c === "object"
-        ? (c as Record<string, unknown>).inMailbox
-        : undefined;
-    return (
-      typeof id === "string" &&
-      id !== ALL_MAIL &&
-      id !== "l_TRASH" &&
-      id !== "l_SPAM"
-    );
-  });
+        : []
+  ).filter((c): c is Record<string, unknown> => !!c && typeof c === "object");
+  if (parts.some((c) => c.inMailbox === "l_TRASH" || c.inMailbox === "l_SPAM"))
+    return true;
+  return !parts.some(
+    (c) =>
+      c.hasKeyword === "$draft" ||
+      (typeof c.inMailbox === "string" && c.inMailbox !== ALL_MAIL),
+  );
 }
 
 export class GmailMail {
@@ -1229,7 +1233,16 @@ export class GmailMail {
       return upload;
     }
     const [id, part] = parseBlob(blob);
-    const message = await this.message(id); // proves account ownership / existence even for cached parts.
+    let message: GmailMessage;
+    try {
+      message = await this.message(id); // proves account ownership / existence even for cached parts.
+    } catch (e) {
+      // A draft that was replaced: its parts were kept when the replacement was built (see GmailStore.keepPart).
+      const kept =
+        e instanceof JmapError && e.type === "notFound" ? this.store.uploaded(this.email, blob) : null;
+      if (kept) return kept;
+      throw e;
+    }
     if (part === null) {
       if ((message.sizeEstimate ?? 0) > MAX_BLOB)
         throw new JmapError("tooLarge");
@@ -1367,13 +1380,15 @@ export class GmailMail {
       unreadIn !== undefined ||
       readIn !== undefined;
     const pos = args.position ?? 0;
+    const anchored = args.anchor !== undefined;
+    const anchorOffset = args.anchorOffset ?? 0;
+    if (anchored && !Number.isSafeInteger(anchorOffset))
+      throw invalidArguments("Invalid anchorOffset");
     if (
       simple &&
       !ascending &&
       !args.collapseThreads &&
-      args.anchor === undefined &&
-      Number.isSafeInteger(pos) &&
-      (pos as number) >= 0
+      (anchored || (Number.isSafeInteger(pos) && (pos as number) >= 0))
     ) {
       const box =
         unreadIn ??
@@ -1393,8 +1408,12 @@ export class GmailMail {
       // the same call: they cost nothing more and let {@link warm} read
       // ahead of a scroll.
       const ahead = count >= LIST_FROM ? count : 0;
+      // A page by anchor doesn't know where it starts: it lists whole pages
+      // until the anchor turns up.
       const pageSize = String(
-        Math.min(500, Math.max(1, (pos as number) + count + ahead)),
+        anchored
+          ? 500
+          : Math.min(500, Math.max(1, (pos as number) + count + ahead)),
       );
       type Listing = Record<string, string | string[]>;
       // A folder other than Trash and Spam lists without them, as Gmail
@@ -1453,17 +1472,25 @@ export class GmailMail {
         const listing: Listing = label
           ? labelListing(label.id)
           : { q: await q() };
-        const wanted = Math.min(total, (pos as number) + count);
+        const original = this.store.originalIds(this.email);
+        // Where the page starts: the position, or for a page by anchor the
+        // anchor's place in the listing once a listed page has shown it.
+        let start: number | undefined = anchored ? undefined : (pos as number);
         const refs = new Map<string, { id: string; threadId: string }>();
         let token = "";
         const tokens = new Set<string>();
-        if (count && (pos as number) < total)
+        if (anchored || (count && (pos as number) < total))
           do {
             const cursor = token;
             const page = await listPage(listing, cursor);
-            for (const reference of page.messages ?? [])
+            for (const reference of page.messages ?? []) {
+              if (refs.has(reference.id)) continue;
               refs.set(reference.id, reference);
+              if (start === undefined && "m_" + original(reference.id) === args.anchor)
+                start = Math.max(0, refs.size - 1 + (anchorOffset as number));
+            }
             token = page.nextPageToken ?? "";
+            if (start === undefined && refs.size >= ANCHOR_WALK) break;
             if (token && tokens.has(token))
               throw new JmapError(
                 "serverUnavailable",
@@ -1475,35 +1502,39 @@ export class GmailMail {
                 "serverUnavailable",
                 "Query exceeds the experimental index limit",
               );
-          } while (token && refs.size < wanted);
-        return {
-          accountId: this.accountId,
-          // The filter identity, without paying for the search translation on
-          // the label path: a folder page and an unread page of the same
-          // folder are different queries.
-          queryState: hash([
-            state,
-            label
-              ? [
-                  "label",
-                  label.id,
-                  unreadIn ? "unread" : readIn ? "read" : "all",
-                  skipSpamTrash,
-                ]
-              : search,
-          ]),
-          canCalculateChanges: false,
-          position: pos,
-          ids: this.warm(
-            [...refs.values()].slice(pos as number, (pos as number) + count),
-            [...refs.values()].slice(
-              (pos as number) + count,
-              (pos as number) + count + ahead,
-            ),
-          ).map((r) => "m_" + this.store.originalId(this.email, r.id)),
-          ...(args.calculateTotal === true ? { total } : {}),
-          ...((limit as number) > MAX_QUERY ? { limit: MAX_QUERY } : {}),
-        };
+          } while (
+            token &&
+            (start === undefined || refs.size < Math.min(total, start + count))
+          );
+        // The whole folder is listed and the anchor isn't in it.
+        if (start === undefined && !token) throw new JmapError("anchorNotFound");
+        // An anchor further down than the walk goes: enumerate the folder below.
+        if (start !== undefined)
+          return {
+            accountId: this.accountId,
+            // The filter identity, without paying for the search translation on
+            // the label path: a folder page and an unread page of the same
+            // folder are different queries.
+            queryState: hash([
+              state,
+              label
+                ? [
+                    "label",
+                    label.id,
+                    unreadIn ? "unread" : readIn ? "read" : "all",
+                    skipSpamTrash,
+                  ]
+                : search,
+            ]),
+            canCalculateChanges: false,
+            position: start,
+            ids: this.warm(
+              [...refs.values()].slice(start, start + count),
+              [...refs.values()].slice(start + count, start + count + ahead),
+            ).map((r) => "m_" + original(r.id)),
+            ...(args.calculateTotal === true ? { total } : {}),
+            ...((limit as number) > MAX_QUERY ? { limit: MAX_QUERY } : {}),
+          };
       }
     }
     // Enumerate IDs only: exact totals and reverse/anchor pagination without
@@ -1547,6 +1578,7 @@ export class GmailMail {
     );
     const ordered = ascending ? [...references].reverse() : references;
     const seenThreads = new Set<string>();
+    const original = this.store.originalIds(this.email);
     const ids = ordered
       .filter((r) => {
         if (!args.collapseThreads) return true;
@@ -1554,7 +1586,7 @@ export class GmailMail {
         seenThreads.add(r.threadId);
         return true;
       })
-      .map((r) => "m_" + this.store.originalId(this.email, r.id));
+      .map((r) => "m_" + original(r.id));
     let position = args.position ?? 0;
     if (!Number.isSafeInteger(position))
       throw invalidArguments("Invalid position");

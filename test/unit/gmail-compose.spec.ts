@@ -13,6 +13,8 @@ import { dispatch } from "../../src/jmap/router.js";
 import { registerGmailBackend } from "../../src/gmail/backend.js";
 import { CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY } from "../../src/jmap/capabilities.js";
 import { headerValues, parseAddressList } from "../../src/mapping/buildMime.js";
+import { blobId } from "../../src/gmail/message.js";
+import { asText, parseHeaderBlock } from "../../src/imap/headers.js";
 const email = "writer@example.test";
 const caps = [CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY];
 const profile = { emailAddress: email, historyId: "1", messagesTotal: 0, threadsTotal: 0 };
@@ -200,6 +202,8 @@ it.each([
   { subject: "hello\r\nBcc: injected@example.test" },
   { bodyValues: { t: { value: 42 } } },
   { mailboxIds: { l_INBOX: true } },
+  { keywords: { $seen: true } },
+  { keywords: { $draft: true, "$label:todo": false } },
 ])("rejects malformed or spoofed composition %j", async (extra) => {
   const { mail, mutate } = await setup();
   const r = (await mail.methods()["Email/set"]!({
@@ -208,6 +212,70 @@ it.each([
   })) as any;
   expect(r.notCreated.d.type).toBe("invalidProperties");
   expect(mutate).not.toHaveBeenCalled();
+});
+it("saves and sends a draft that carries the tags of the draft it replaces #87", async () => {
+  const { mail, save, request, drafts } = await setup();
+  const keywords = { $draft: true, $seen: true, "$label:todo": true, $flagged: true };
+  const draft = await save({ keywords });
+  // Gmail's new draft has none of them, and the answer says so.
+  expect(draft.keywords).toEqual({ $draft: true, $seen: true });
+  expect(drafts.size).toBe(1);
+  // The webmail's send creates the final draft with the same keywords.
+  const r = await request([
+    ["Email/set", { accountId: mail.accountId, create: { final: { ...draftInput(), keywords } } }, "0"],
+    [
+      "EmailSubmission/set",
+      {
+        accountId: mail.accountId,
+        create: { send: { emailId: "#final", identityId: "gi_" + mail.accountId } },
+      },
+      "1",
+    ],
+  ]);
+  expect((r.methodResponses[1]![1].created as any).send.undoStatus).toBe("final");
+});
+it("keeps the attachment of a draft it replaced for the next save and the send #88", async () => {
+  const { mail, store, save, messages, drafts } = await setup();
+  const bytes = Buffer.from("%PDF-1.4 opened draft attachment");
+  const opened = {
+    id: "opened",
+    threadId: "topened",
+    labelIds: ["DRAFT"],
+    internalDate: "500",
+    payload: {
+      partId: "",
+      mimeType: "multipart/mixed",
+      parts: [
+        { partId: "0", mimeType: "text/plain", body: { data: Buffer.from("Hi").toString("base64url"), size: 2 } },
+        {
+          partId: "1",
+          mimeType: "application/pdf",
+          filename: "offer.pdf",
+          body: { data: bytes.toString("base64url"), size: bytes.length },
+        },
+      ],
+    },
+  };
+  messages.set(opened.id, opened);
+  drafts.set("dopened", { id: "dopened", message: opened });
+  // The webmail keeps the blobId it read from the draft it opened.
+  const attachments = [
+    { blobId: blobId("opened", "1"), type: "application/pdf", name: "offer.pdf", disposition: "attachment" },
+  ];
+  const first = await save({ attachments });
+  const gone = (await mail.methods()["Email/set"]!({ accountId: mail.accountId, destroy: ["m_opened"] })) as any;
+  expect(gone.destroyed).toEqual(["m_opened"]);
+  expect(messages.has("opened")).toBe(false);
+  const second = await save({ attachments });
+  expect(second.id).not.toBe(first.id);
+  const latest = drafts.get([...drafts.keys()].at(-1)!);
+  const parsed = await simpleParser(Buffer.from(latest.message.raw, "base64url"));
+  expect(parsed.attachments[0]!.content).toEqual(bytes);
+  // Downloads of the old blob are answered too, for this account only.
+  expect((await mail.download(attachments[0]!.blobId)).body).toEqual(bytes);
+  expect(store.uploaded("other@example.test", attachments[0]!.blobId)).toBeNull();
+  // A blob nothing kept still fails as before.
+  await expect(mail.download(blobId("opened", "0"))).rejects.toMatchObject({ type: "notFound" });
 });
 it("isolates uploaded blobs by account and expires them", async () => {
   const { mail, store } = await setup();
@@ -685,4 +753,67 @@ it("refuses a draft address that isn't one plain address, and writes names as th
   await save({ to: [{ name: "Doe, Jörg 🚀", email: "recipient@example.test" }] });
   const raw = Buffer.from([...drafts.values()][0].message.raw, "base64url");
   expect(headerValues(raw, "to").flatMap(parseAddressList).map((e) => e.address)).toEqual(["recipient@example.test"]);
+});
+it("sends the User-Agent and Autocrypt headers Ltt.rs sets on a draft #84", async () => {
+  const { mail, request, messages } = await setup();
+  const keydata = crypto.randomBytes(2400).toString("base64");
+  const r = await request([
+    [
+      "Email/set",
+      {
+        accountId: mail.accountId,
+        create: {
+          e0: {
+            ...draftInput(),
+            "header:User-Agent:asText": "Ltt.rs 0.4.2 (Gerät)",
+            "header:Autocrypt:asText:all": [
+              `addr=${email}; prefer-encrypt=mutual; keydata=${keydata}`,
+              `addr=${email}; keydata=c2Vjb25k`,
+            ],
+            "header:Disposition-Notification-To:asText": email,
+          },
+        },
+      },
+      "0",
+    ],
+    [
+      "EmailSubmission/set",
+      { accountId: mail.accountId, create: { es0: { emailId: "#e0", identityId: "gi_" + mail.accountId } } },
+      "1",
+    ],
+  ]);
+  expect((r.methodResponses[1]![1] as any).created?.es0?.undoStatus).toBe("final");
+  const sent = [...messages.values()].find((m) => m.labelIds.includes("SENT"));
+  const raw = Buffer.from(sent.raw, "base64url");
+  const parsed = await simpleParser(raw);
+  expect(asText(parseHeaderBlock(raw), "User-Agent")).toBe("Ltt.rs 0.4.2 (Gerät)");
+  expect(parsed.headers.get("disposition-notification-to")).toMatchObject({ value: [{ address: email }] });
+  const autocrypt = headerValues(raw, "autocrypt").map((v) => v.replace(/\r\n/g, ""));
+  expect(autocrypt).toHaveLength(2);
+  expect(autocrypt[0]!.split("keydata=")[1]!.replace(/\s/g, "")).toBe(keydata);
+  expect(autocrypt[1]!.trim()).toBe(`addr=${email}; keydata=c2Vjb25k`);
+  for (const l of raw.toString("latin1").split("\r\n")) expect(l.length).toBeLessThanOrEqual(998);
+});
+it.each([
+  { "header:X-Test:asText": "x\r\nBcc: injected@example.test" },
+  { "header:X-Test:asText": "x\nBcc: injected@example.test" },
+  { "header:X-Test:asText:all": ["fine", "x\r\nBcc: injected@example.test"] },
+  { "header:X-Test:asText:all": "not a list" },
+  { "header:X-Test:asText": ["a list"] },
+  { "header:Bcc:asText": "injected@example.test" },
+  { "header:subject:asText": "second subject" },
+  { "header:Content-Type:asText": "text/html" },
+  { "header:MIME-Version:asText": "1.0" },
+  { "header:X-Test": "raw form" },
+  { "header:X-Test:asRaw": " raw form" },
+  { "header:X Test:asText": "space in the name" },
+  { "header:X-Test:asText": "one", "header:x-test:asText:all": ["two"] },
+])("refuses header property %j on a draft #84", async (extra) => {
+  const { mail, mutate } = await setup();
+  const r = (await mail.methods()["Email/set"]!({
+    accountId: mail.accountId,
+    create: { d: { ...draftInput(), ...extra } },
+  })) as any;
+  expect(r.notCreated.d.type).toBe("invalidProperties");
+  expect(mutate).not.toHaveBeenCalled();
 });
