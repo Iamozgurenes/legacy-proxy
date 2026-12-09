@@ -37,6 +37,7 @@ import { PushIdleManager } from "./push/idle.js";
 import { CalendarWatcher } from "./push/calendar-watch.js";
 import { calendarEventState, calendarsAvailable, isKnownEventState, lastServedEventState } from "./jmap/methods/calendars.js";
 
+import { SIGNATURE_IMAGE_MAX_BYTES, SignatureImages } from "./signatureImages.js";
 import { loadGmailConfig } from "./gmail/config.js";
 import { GmailStore } from "./gmail/store.js";
 import { GmailConnection } from "./gmail/connection.js";
@@ -1012,6 +1013,46 @@ app.post<{ Params: { accountId: string } }>(
     };
   },
 );
+
+// Fork: pictures for a mail signature. A signed-in user uploads one; anyone
+// loads it by its address, which is what a recipient's mail client does.
+const signatureImages = new SignatureImages(cfg.dataDir);
+
+app.post(
+  "/jmap/signature-image",
+  { bodyLimit: SIGNATURE_IMAGE_MAX_BYTES + 1024 },
+  async (req, reply) => {
+    const account = await requireAccount(req, reply);
+    if (!account) return reply;
+    const raw = req.body;
+    const body = Buffer.isBuffer(raw) ? raw : raw instanceof Uint8Array ? Buffer.from(raw) : null;
+    if (!body) return reply.code(400).send({ error: "empty" });
+    const saved = signatureImages.save(account.id, body);
+    if (!saved.ok) {
+      const status = { empty: 400, tooLarge: 413, type: 415, quota: 429 }[saved.reason];
+      return reply.code(status).send({ error: saved.reason });
+    }
+    return {
+      name: saved.name,
+      url: `${cfg.publicUrl}/signature-images/${saved.name}`,
+      type: saved.type.mime,
+      size: saved.size,
+    };
+  },
+);
+
+app.get<{ Params: { name: string } }>("/signature-images/:name", async (req, reply) => {
+  const found = signatureImages.read(req.params.name);
+  if (!found) return reply.code(404).send({ error: "not found" });
+  return reply
+    .header("Content-Type", found.type.mime)
+    .header("X-Content-Type-Options", "nosniff")
+    .header("Content-Security-Policy", "default-src 'none'; sandbox")
+    .header("Cross-Origin-Resource-Policy", "cross-origin")
+    // The name is the content's hash: what it names never changes.
+    .header("Cache-Control", "public, max-age=31536000, immutable")
+    .send(found.data);
+});
 
 app.get<{ Querystring: { types?: string; closeafter?: string; ping?: string } }>(
   "/jmap/eventsource",
