@@ -1041,6 +1041,27 @@ app.post(
   },
 );
 
+app.get("/jmap/signature-images", async (req, reply) => {
+  const account = await requireAccount(req, reply);
+  if (!account) return reply;
+  return {
+    images: signatureImages.list(account.id).map((image) => ({
+      name: image.name,
+      url: `${cfg.publicUrl}/signature-images/${image.name}`,
+      type: image.type.mime,
+      size: image.size,
+      uploadedAt: image.uploadedAt,
+    })),
+  };
+});
+
+app.delete<{ Params: { name: string } }>("/jmap/signature-image/:name", async (req, reply) => {
+  const account = await requireAccount(req, reply);
+  if (!account) return reply;
+  if (!signatureImages.remove(account.id, req.params.name)) return reply.code(404).send({ error: "not found" });
+  return reply.code(204).send();
+});
+
 app.get<{ Params: { name: string } }>("/signature-images/:name", async (req, reply) => {
   const found = signatureImages.read(req.params.name);
   if (!found) return reply.code(404).send({ error: "not found" });

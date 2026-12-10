@@ -93,6 +93,35 @@ describe("SignatureImages", () => {
     }
   });
 
+  it("lists only the account's own pictures", () => {
+    const a = images.save(1, PNG);
+    const b = images.save(1, JPEG);
+    images.save(2, GIF);
+    if (!a.ok || !b.ok) throw new Error("save failed");
+    const mine = images.list(1);
+    expect(mine.map((i) => i.name).sort()).toEqual([a.name, b.name].sort());
+    expect(mine.find((i) => i.name === a.name)).toMatchObject({ size: PNG.length, type: { mime: "image/png" } });
+    expect(images.list(3)).toEqual([]);
+  });
+
+  it("removes a picture for its owner only, and deletes the file once nobody has it", () => {
+    const saved = images.save(1, PNG);
+    images.save(2, PNG);
+    if (!saved.ok) throw new Error("save failed");
+    expect(images.remove(3, saved.name)).toBe(false);
+    expect(images.remove(1, saved.name)).toBe(true);
+    expect(images.list(1)).toEqual([]);
+    // Account 2 still has it, so it is still served.
+    expect(images.read(saved.name)).not.toBeNull();
+    expect(images.remove(2, saved.name)).toBe(true);
+    expect(images.read(saved.name)).toBeNull();
+    expect(images.remove(2, saved.name)).toBe(false);
+  });
+
+  it("refuses to remove a name it didn't make", () => {
+    expect(images.remove(1, "../index.json")).toBe(false);
+  });
+
   it("keeps its pictures across a restart", () => {
     const saved = images.save(1, JPEG);
     if (!saved.ok) throw new Error("save failed");

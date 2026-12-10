@@ -118,6 +118,50 @@ export class SignatureImages {
     return { ok: true, name, type, size: body.length };
   }
 
+  /** The pictures `accountId` uploaded, newest first. */
+  list(accountId: number): { name: string; type: SignatureImageType; size: number; uploadedAt: number }[] {
+    const out: { name: string; type: SignatureImageType; size: number; uploadedAt: number }[] = [];
+    for (const [name, owners] of Object.entries(this.readIndex().owners)) {
+      if (!owners.includes(accountId) || !NAME_RE.test(name)) continue;
+      try {
+        const stat = fs.statSync(path.join(this.dir, name));
+        out.push({
+          name,
+          type: TYPES[name.slice(name.lastIndexOf(".") + 1) as SignatureImageType["ext"]],
+          size: stat.size,
+          uploadedAt: stat.mtimeMs,
+        });
+      } catch {
+        // The file is gone: leave it out.
+      }
+    }
+    return out.sort((a, b) => b.uploadedAt - a.uploadedAt);
+  }
+
+  /**
+   * Takes `name` out of `accountId`'s pictures. The file itself goes once nobody
+   * else has uploaded the same picture. False when it wasn't theirs.
+   */
+  remove(accountId: number, name: string): boolean {
+    if (!NAME_RE.test(name)) return false;
+    const index = this.readIndex();
+    const owners = index.owners[name];
+    if (!owners || !owners.includes(accountId)) return false;
+    const rest = owners.filter((id) => id !== accountId);
+    if (rest.length > 0) {
+      index.owners[name] = rest;
+    } else {
+      delete index.owners[name];
+      try {
+        fs.unlinkSync(path.join(this.dir, name));
+      } catch {
+        // Already gone.
+      }
+    }
+    this.writeIndex(index);
+    return true;
+  }
+
   /** The stored picture called `name`, or null: an unknown name, or one that isn't ours. */
   read(name: string): { data: Buffer; type: SignatureImageType } | null {
     if (!NAME_RE.test(name)) return null;
