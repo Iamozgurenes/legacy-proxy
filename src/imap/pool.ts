@@ -59,9 +59,12 @@ export type PoolRole = "interactive" | "bulk";
 // imapflow. Kept small so one user cannot exhaust a server's per-account
 // connection limit — IMAP servers commonly cap that in the 4-10 range, and
 // the push IDLE worker holds one more outside this pool.
+// Fork: 5 bulk connections instead of 2. With large mailboxes, downloads and
+// inline images queued behind each other and behind the scans for seconds.
+// Our Dovecot (Mailcow) allows far more per user than the 9 this adds up to.
 const MAX_PER_ROLE: Record<PoolRole, number> = {
   interactive: 3,
-  bulk: 2,
+  bulk: 5,
 };
 
 /** A borrowed connection. `release` must be called exactly once. */

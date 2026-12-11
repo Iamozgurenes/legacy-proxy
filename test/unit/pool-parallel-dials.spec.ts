@@ -79,9 +79,9 @@ describe("parallel requests and a stored password the server refuses", () => {
     await pool.closeAll();
   });
 
-  // With a password that works: the role caps (3 interactive, 2 bulk) count
+  // With a password that works: the role caps (3 interactive, 5 bulk) count
   // dials in progress as well as open connections.
-  it("opens no more connections than the role caps when eight requests arrive at once", async () => {
+  it("opens no more connections than the role caps when ten requests arrive at once", async () => {
     const username = "w@test.local";
     imap.users[username] = "right";
     const account = store.upsertAccount({
@@ -93,14 +93,14 @@ describe("parallel requests and a stored password the server refuses", () => {
     });
     const pool = poolFor();
     const before = imap.logins;
-    const roles = ["interactive", "interactive", "interactive", "interactive", "bulk", "bulk", "bulk", "bulk"] as const;
+    const roles = ["interactive", "interactive", "interactive", "interactive", "bulk", "bulk", "bulk", "bulk", "bulk", "bulk"] as const;
     // Each borrower gives its connection back shortly after it got one, so callers parked at a cap go on.
     await Promise.all(
       roles.map((role) =>
         pool.acquire(account, role).then((lease) => new Promise<void>((r) => setTimeout(() => (lease.release(), r()), 200))),
       ),
     );
-    expect(imap.logins - before).toBeLessThanOrEqual(5);
+    expect(imap.logins - before).toBeLessThanOrEqual(8);
     await pool.closeAll();
   });
 });
