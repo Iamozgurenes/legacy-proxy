@@ -782,6 +782,7 @@ app.post("/jmap", async (req, reply) => {
 // are the ones streaming exists for, and holding one in memory to write it to
 // SQLite would undo that. Total cap and TTL are the BLOB_CACHE_* settings.
 const DOWNLOAD_CACHE_MAX_PART_BYTES = 2 * 1024 * 1024;
+const DOWNLOAD_CHUNK_BYTES = 1024 * 1024;
 
 app.get<{ Params: { accountId: string; blobId: string; type: string; name: string } }>(
   "/jmap/download/:accountId/:blobId/:type/:name",
@@ -869,10 +870,13 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     };
 
     try {
+      // Fork: imapflow asks for a part in pieces, one FETCH after another,
+      // 64 KB each by default: some 70 round trips for a 3 MB attachment,
+      // which took seconds. 1 MB pieces need a handful.
       const dl = await client.download(
         `${emailParts.uid}`,
         parsed.partId ?? undefined,
-        { uid: true },
+        { uid: true, chunkSize: DOWNLOAD_CHUNK_BYTES },
       );
       // imapflow answers `{}` rather than null when the FETCH came back
       // without the message or part (expunged, or the server could not
