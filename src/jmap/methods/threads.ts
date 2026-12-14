@@ -81,12 +81,19 @@ export interface IncrementalScanPlan {
   uidnext: number;
 }
 
+// Fork: how much of the backlog one scan takes. Upstream takes 500, which left
+// a 30,000-message inbox that was 6,700 UIDs behind catching up for days, with
+// mail showing up piece by piece. Headers are small, so 5,000 is a few seconds
+// on the bulk connection.
+export const BACKLOG_PER_SCAN = 5_000;
+const NEWEST_PER_SCAN = 500;
+
 /**
  * How to catch a folder up. A large folder that already has a scan, and is
- * more than 2,000 UIDs behind, fetches the newest 500 and the next 500 of the
- * backlog. The saved uidnext moves only through the backlog, so a later scan
- * continues into the hole. Expunged UIDs can still linger, because `SEARCH ALL`
- * stays skipped on these folders.
+ * more than 2,000 UIDs behind, fetches the newest 500 and the next
+ * BACKLOG_PER_SCAN of the backlog. The saved uidnext moves only through the
+ * backlog, so a later scan continues into the hole. Expunged UIDs can still
+ * linger, because `SEARCH ALL` stays skipped on these folders.
  */
 export function incrementalScan(
   exists: number,
@@ -96,8 +103,8 @@ export function incrementalScan(
 ): IncrementalScanPlan {
   const capped = hasPriorScan && exists > LARGE_MAILBOX_MESSAGES && uidNext - startUid > 2_000;
   if (!capped) return { ranges: [{ start: startUid, end: null }], uidnext: uidNext };
-  const tail = Math.max(startUid, uidNext - 500);
-  const uidnext = Math.min(uidNext, startUid + 500);
+  const tail = Math.max(startUid, uidNext - NEWEST_PER_SCAN);
+  const uidnext = Math.min(uidNext, startUid + BACKLOG_PER_SCAN);
   const ranges: IncrementalScanPlan["ranges"] = [{ start: startUid, end: uidnext - 1 }];
   if (tail > uidnext - 1) ranges.push({ start: tail, end: null });
   return { ranges, uidnext };
