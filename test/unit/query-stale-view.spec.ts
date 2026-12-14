@@ -48,6 +48,13 @@ it("lists mail that arrived while the pooled connection kept its old view", asyn
       view = [...server];
     },
     search: async () => view,
+    // Dates for ordering by arrival: UID order here, as in an untouched folder.
+    fetch: async function* (set: string) {
+      for (const part of set.split(",")) {
+        const [a, b = a] = part.split(":").map(Number);
+        for (let uid = a!; uid <= b!; uid++) yield { uid, internalDate: new Date(uid * 1000) };
+      }
+    },
   };
   const ctx = { account, client: client as unknown as ImapFlow, store };
   const args = {

@@ -625,6 +625,41 @@ async function fetchSortMetadata(
   return out;
 }
 
+// INTERNALDATE never changes for a (mailbox, uidvalidity, uid), so each date is
+// fetched once and only UIDs not seen before are asked for afterwards.
+const MAX_DATE_CACHES = 32;
+const internalDateCache = new Map<string, Map<number, number>>();
+
+/** UIDs oldest first by INTERNALDATE (UID breaks ties), not by arrival number. */
+export async function sortUidsByReceived(
+  client: ImapFlow,
+  cacheKey: string,
+  uids: number[],
+): Promise<number[]> {
+  if (uids.length < 2) return uids;
+  let dates = internalDateCache.get(cacheKey);
+  if (dates) {
+    internalDateCache.delete(cacheKey); // refresh recency
+  } else {
+    dates = new Map();
+  }
+  internalDateCache.set(cacheKey, dates);
+  while (internalDateCache.size > MAX_DATE_CACHES) {
+    const oldest = internalDateCache.keys().next().value;
+    if (oldest === undefined) break;
+    internalDateCache.delete(oldest);
+  }
+  const missing = uids.filter((uid) => !dates!.has(uid));
+  if (missing.length > 0) {
+    for await (const msg of fetchByUid(client, missing, { uid: true, internalDate: true })) {
+      if (msg.uid == null) continue;
+      dates.set(Number(msg.uid), dateMs(msg.internalDate) ?? 0);
+    }
+  }
+  const dateOf = (uid: number) => dates!.get(uid) ?? 0;
+  return uids.slice().sort((a, b) => dateOf(a) - dateOf(b) || a - b);
+}
+
 function pickFirstAddr(addrs: { address?: string }[] | undefined): string | undefined {
   return addrs?.[0]?.address ?? undefined;
 }
@@ -771,7 +806,15 @@ async function emailQuerySingleMailboxFull(
       // Explicit comparator: RFC 8620 defaults isAscending to true. No
       // comparator at all: keep the legacy newest-first default.
       const uidAscending = sort.length > 0 ? sort[0]!.isAscending !== false : ascending;
-      orderedUids = uidAscending ? uids : uids.slice().reverse();
+      // Fork: UID order is arrival order only when nothing was ever restored or
+      // moved into the folder. A mailbox that was, has December mail at UID
+      // 16772 and July mail at UID 37409, and a UID-ordered list stops in July.
+      const byDate = await sortUidsByReceived(
+        ctx.client,
+        `${ctx.account.id}:${m.mailboxIdx}:${uidvalidity}`,
+        uids,
+      );
+      orderedUids = uidAscending ? byDate : byDate.slice().reverse();
     } else {
       const meta = await fetchSortMetadata(ctx.client, uids, needsFetch);
       const hits: SortableHit[] = uids.map((uid) => ({
