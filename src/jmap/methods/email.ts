@@ -12,7 +12,7 @@ import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailbo
 import { log } from "../../util/log.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
-import { buildThreadIndex } from "./threads.js";
+import { buildThreadIndex, buildThreadIndexForList } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
 import { unescapePointerToken } from "../refs.js";
@@ -456,7 +456,7 @@ export async function emailQuery(
   }
 
   if (args.collapseThreads === true) {
-    const indexed = await buildThreadIndex(ctx);
+    const indexed = await buildThreadIndexForList(ctx);
     const seen = new Set<string>();
     const dedup: string[] = [];
     for (const id of orderedIds) {

@@ -415,6 +415,35 @@ async function rebuildThreadIndex(
   }
 }
 
+// Fork: how long a message list waits for the thread scan. Upstream waits for
+// the whole scan; on a 30,000-message inbox that is behind, the scan outlasts
+// the browser's 30 s limit and the list never arrives. Past this wait the list
+// is answered from the index as it stands (unscanned mail counts as threads of
+// one) and the scan keeps running in the background for the next request.
+export const LIST_THREAD_INDEX_WAIT_MS = 5_000;
+
+export async function buildThreadIndexForList(
+  ctx: ThreadCtx,
+  waitMs: number = LIST_THREAD_INDEX_WAIT_MS,
+): Promise<ThreadIndex> {
+  const build = buildThreadIndex(ctx);
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), waitMs);
+  });
+  try {
+    const done = await Promise.race([build, late]);
+    if (done) return done;
+  } finally {
+    clearTimeout(timer);
+  }
+  // Still scanning: never leave the build's rejection unhandled.
+  build.catch((e) => log.warn({ err: (e as Error).message }, "thread scan: background build failed"));
+  return (
+    getCachedThreadIndex(ctx.account.id) ?? { members: new Map(), byEmail: new Map(), flagsByEmail: new Map() }
+  );
+}
+
 function accountHasBeenScanned(ctx: ThreadCtx): boolean {
   const missing = ctx.store
     .prep(
